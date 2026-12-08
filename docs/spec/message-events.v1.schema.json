@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:loom-chat:message-events:v1",
+  "title": "Loom Chat v1 message contracts",
+  "oneOf": [
+    { "$ref": "#/$defs/MessageCreated" },
+    { "$ref": "#/$defs/MessageAvailable" },
+    { "$ref": "#/$defs/Message" }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "UtcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "(?:[Zz]|\\+00:00)$"
+    },
+    "MessageRef": {
+      "type": "object",
+      "required": ["scope_id", "message_id", "position"],
+      "properties": {
+        "scope_id": { "$ref": "#/$defs/Id" },
+        "message_id": { "$ref": "#/$defs/Id" },
+        "position": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+      },
+      "additionalProperties": true
+    },
+    "MessageCreated": {
+      "type": "object",
+      "required": ["event_id", "type", "schema_version", "occurred_at", "payload"],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/Id" },
+        "type": { "const": "message.created" },
+        "schema_version": { "const": 1 },
+        "occurred_at": { "$ref": "#/$defs/UtcTimestamp" },
+        "payload": { "$ref": "#/$defs/MessageRef" }
+      },
+      "additionalProperties": true
+    },
+    "MessageAvailable": {
+      "type": "object",
+      "required": ["jsonrpc", "method", "params"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "method": { "const": "chat.message.available" },
+        "params": { "$ref": "#/$defs/MessageRef" },
+        "id": false
+      },
+      "additionalProperties": true
+    },
+    "Message": {
+      "type": "object",
+      "allOf": [{ "$ref": "#/$defs/MessageRef" }],
+      "required": ["author_actor_id", "content", "created_at"],
+      "properties": {
+        "author_actor_id": { "$ref": "#/$defs/Id" },
+        "content": true,
+        "created_at": { "$ref": "#/$defs/UtcTimestamp" },
+        "reply_to_message_id": { "$ref": "#/$defs/Id" }
+      },
+      "additionalProperties": true
+    }
+  }
+}
