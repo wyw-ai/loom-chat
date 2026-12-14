@@ -8,6 +8,15 @@
     { "$ref": "#/$defs/Message" }
   ],
   "$defs": {
+    "ActorRef": {
+      "type": "object",
+      "required": ["issuer", "subject"],
+      "properties": {
+        "issuer": { "type": "string", "minLength": 1, "not": { "pattern": "\\s" } },
+        "subject": { "type": "string", "minLength": 1, "not": { "pattern": "\\s" } }
+      },
+      "additionalProperties": false
+    },
     "Id": {
       "type": "string",
       "minLength": 1
@@ -24,8 +33,7 @@
         "scope_id": { "$ref": "#/$defs/Id" },
         "message_id": { "$ref": "#/$defs/Id" },
         "position": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
-      },
-      "additionalProperties": true
+      }
     },
     "MessageCreated": {
       "type": "object",
@@ -35,9 +43,9 @@
         "type": { "const": "message.created" },
         "schema_version": { "const": 1 },
         "occurred_at": { "$ref": "#/$defs/UtcTimestamp" },
-        "payload": { "$ref": "#/$defs/MessageRef" }
+        "payload": { "$ref": "#/$defs/MessageRef", "unevaluatedProperties": false }
       },
-      "additionalProperties": true
+      "additionalProperties": false
     },
     "MessageAvailable": {
       "type": "object",
@@ -45,22 +53,21 @@
       "properties": {
         "jsonrpc": { "const": "2.0" },
         "method": { "const": "chat.message.available" },
-        "params": { "$ref": "#/$defs/MessageRef" },
-        "id": false
+        "params": { "$ref": "#/$defs/MessageRef", "unevaluatedProperties": false }
       },
-      "additionalProperties": true
+      "additionalProperties": false
     },
     "Message": {
       "type": "object",
       "allOf": [{ "$ref": "#/$defs/MessageRef" }],
-      "required": ["author_actor_id", "content", "created_at"],
+      "required": ["author", "content", "created_at"],
       "properties": {
-        "author_actor_id": { "$ref": "#/$defs/Id" },
+        "author": { "$ref": "#/$defs/ActorRef" },
         "content": true,
         "created_at": { "$ref": "#/$defs/UtcTimestamp" },
         "reply_to_message_id": { "$ref": "#/$defs/Id" }
       },
-      "additionalProperties": true
+      "unevaluatedProperties": false
     }
   }
 }
