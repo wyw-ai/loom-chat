@@ -1,6 +1,6 @@
 # 从 OI 使用 Loom Chat
 
-官方 `loom-chat` OIApp 通过公开 RPC 使用独立的 Chat 服务。下面是目标契约。OIS 按 Service 控制可调用的成员，Chat 依[当前身份与委托](../README.md#identity)核实每次实际操作。工具参数只表达要做的事。作者、实际调用者和委托依据取自可信上下文。
+官方 [loom-chat OIApp](../../../oiapp/app.yaml) 通过本机 HTTP 服务使用 Chat。实例绑定单一身份和接收视图。OIS 按 Service 控制可调用的成员，Chat 依[当前身份与委托](../README.md#identity)核实每次实际操作。工具参数只表达要做的事。作者、实际调用者和委托依据取自可信上下文。实例用本人权限调用，代发由 HTTP 服务办理。[运行说明](../../../README.md)
 
 <a id="actions"></a>
 ## 11 个 Action

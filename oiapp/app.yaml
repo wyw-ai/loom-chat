@@ -1,0 +1,116 @@
+version: 2
+app: {code: loom-chat}
+runtime: {command: [python, -B, -X, utf8, worker.py]}
+events:
+  message_received:
+    description: Newly visible message reference in the registered view
+    payload_schema:
+      type: object
+      required: [scope_id, message_id, position]
+      properties:
+        scope_id: {type: string}
+        message_id: {type: string}
+        position: {type: integer}
+      additionalProperties: false
+actions:
+  list_scopes:
+    description: List visible conversations and continue with next_cursor
+    input_schema:
+      type: object
+      properties:
+        query: {type: string}
+        cursor: {type: string}
+        limit: {type: integer}
+      additionalProperties: false
+  get_scope:
+    description: Read conversation participants and your available permissions
+    input_schema:
+      type: object
+      required: [scope_id]
+      properties:
+        scope_id: {type: string}
+      additionalProperties: false
+  open_dm:
+    description: Find or create a private conversation using the complete peer identity
+    input_schema:
+      type: object
+      required: [peer]
+      properties:
+        peer: {type: object}
+      additionalProperties: false
+  send_message:
+    description: Submit JSON content to a peer or conversation or as a reply
+    input_schema:
+      type: object
+      required: [content]
+      properties:
+        to: {type: object}
+        scope_id: {type: string}
+        reply_to: {type: string}
+        mentions: {type: array, items: {type: object}}
+        idempotency_key: {type: string}
+      additionalProperties: true
+  get_message:
+    description: Read the original message and its author under current permissions
+    input_schema:
+      type: object
+      required: [message_id]
+      properties:
+        message_id: {type: string}
+      additionalProperties: false
+  read_history:
+    description: Read ordered history after a position
+    input_schema:
+      type: object
+      required: [scope_id]
+      properties:
+        scope_id: {type: string}
+        after: {type: integer}
+        limit: {type: integer}
+      additionalProperties: false
+  create_group:
+    description: Create a group with optional initial members
+    input_schema:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string}
+        members: {type: array, items: {type: object}}
+      additionalProperties: false
+  invite_member:
+    description: Invite another actor to this group
+    input_schema:
+      type: object
+      required: [scope_id, actor]
+      properties:
+        scope_id: {type: string}
+        actor: {type: object}
+      additionalProperties: false
+  remove_member:
+    description: Remove a group member
+    input_schema:
+      type: object
+      required: [scope_id, actor]
+      properties:
+        scope_id: {type: string}
+        actor: {type: object}
+      additionalProperties: false
+  set_member_permissions:
+    description: Replace a group member permission set at a known revision
+    input_schema:
+      type: object
+      required: [scope_id, actor, permissions, expected_revision]
+      properties:
+        scope_id: {type: string}
+        actor: {type: object}
+        permissions: {type: array, items: {type: string}}
+        expected_revision: {type: integer}
+      additionalProperties: false
+  leave_group:
+    description: Leave this group
+    input_schema:
+      type: object
+      required: [scope_id]
+      properties:
+        scope_id: {type: string}
+      additionalProperties: false
