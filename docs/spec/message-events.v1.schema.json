@@ -65,7 +65,13 @@
         "author": { "$ref": "#/$defs/ActorRef" },
         "content": true,
         "created_at": { "$ref": "#/$defs/UtcTimestamp" },
-        "reply_to_message_id": { "$ref": "#/$defs/Id" }
+        "reply_to_message_id": { "$ref": "#/$defs/Id" },
+        "mentions": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/ActorRef" }
+        }
       },
       "unevaluatedProperties": false
     }

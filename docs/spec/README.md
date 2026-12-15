@@ -4,6 +4,8 @@
 
 [项目目标](../goal-shaping/current/loom-chat/design.md) · [主体身份与代发](#identity) · [写入幂等](events.md#send-key) · [恢复与联调](events.md#恢复与联调判据)
 
+从 OI 接入时，读[官方 Chat OIApp 的 11 个 Action](reference/actions.md#actions)、[在线补读](reference/actions.md#reconcile)与[等待 Hansion 回复的联调判据](reference/actions.md#hansion-reply)。这些是适配器的目标接口，底层使用 Chat 公开 RPC。接收方不需要自行轮询或访问 Chat 所在部署的 Core。
+
 ## 实现边界
 
 Chat 的公开类型、持久状态和内置处理器只描述聊天协议中可观察的行为。Chat 启动时在自身进程内初始化 Core，通过库调用提交和分发聊天事件。聊天状态、事件记录和订阅进度由本部署持有。外部接入方通过 Chat 协议发言或订阅，自行管理收到消息后执行的动作及其状态。
@@ -17,7 +19,7 @@ Chat 的公开类型、持久状态和内置处理器只描述聊天协议中可
 | Actor | 以 `ActorRef` 唯一标识的参与者。服务核验身份和代发权后确定消息作者。 |
 | Membership | 按 `(scope_id, ActorRef)` 保存成员关系。加入、离开、群内权限均针对该身份，与当前连接和代发程序分开。 |
 | Scope | 一段独立聊天历史的地址。按对方 Actor 发起单聊时，由服务按两个完整的 ActorRef 组成的无序对解析或创建唯一的私有 Scope。群有独立 Scope，参与者相同的两个群有各自的历史。 |
-| Message | 成功发送后具有稳定 ID、作者、所属 Scope 与内容。服务确定同一 Scope 内的写入顺序。回复可显式引用已有消息。阅读、回复和在线订阅是独立操作。 |
+| Message | 成功发送后具有稳定 ID、作者、所属 Scope 与内容。服务确定同一 Scope 内的写入顺序。回复可显式引用已有消息。群消息可用 [`mentions`](events.md#mentions) 明确提及成员。阅读、回复和在线订阅是独立操作。 |
 | 连接与访问权 | 在线连接可以订阅有权读取的 Scope。服务在发送、历史读取、单条读取和推送时分别执行对应的访问检查。私聊仅对该对参与者开放。 |
 
 已绑定的 A 给 B 发第一句话时，只须给出 B 的地址和内容。B 可以离线。给已有群发言时，同一操作的地址换成群 Scope。相同文本可以是两次独立发言。客户端需要安全重试时可提供幂等键，按[写入幂等规则](events.md#send-key)处理。

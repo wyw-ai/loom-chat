@@ -17,3 +17,9 @@
 已整理[目标](../../../current/loom-chat/design.md)、[验收](design.md)、[权限与代发](../../../../spec/README.md#identity)、[写入幂等](../../../../spec/events.md#send-key)。先前按署名区分重试的规则失效。改按实际调用者、规范化目的地和客户端键识别，保留署名、委托修订及消息参数的约束。旧模块草案与测试宿主的单值身份仅作历史或验证参考。实际协议绑定、错误码和完整代发验收仍待落实。
 
 本次整理后目标稿 SHA-256 为 `454d7a9ffbc3c759b0db1abbc6c01515f20d7625da259144157dab692e100d4c`。
+
+## 2026-12-14 · 官方 OIApp
+
+接续 `51a358d`。已将官方适配器的 [11 个 Action](../../../../spec/reference/actions.md#actions)和等待 Hansion 回复接口设计的验收同步至目标与规范。聊天服务继续独立提供公开 RPC，接入方维护规则、等待和投递。目标稿 SHA-256 为 `93c3c998567a6d9f6f39a3ea3bfa02116fb0af1be054729f6e8b9f5617be2842`。
+
+同日补充[群内提及](../../../../spec/events.md#mentions)及[在线漏通知后的补读](../../../../spec/reference/actions.md#reconcile)目标。沿用发送和读取动作，通知仍只传三个定位字段。实际语义判断与投递由接入方验收。目标稿 SHA-256 为 `b42d301ab01cbe9bb57d8d2a5a1cc3146a6f1999e08f7bad14e271056b811f55`。
