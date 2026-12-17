@@ -34,6 +34,7 @@ class Adapter(unittest.TestCase):
         token.write_text(key, encoding="ascii")
         server.bearer = ("Bearer " + key).encode()
         server.database = root / "chat.sqlite"
+        self.chat_db = server.database
         initialize(server.database)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -112,16 +113,28 @@ class Adapter(unittest.TestCase):
         while True:
             resp = self.replies.get(timeout=5)
             if resp.get("call_id") == call:
-                self.assertEqual(resp["type"], "error" if expect_error else "result", resp)
+                self.assertEqual(
+                    resp["type"], "error" if expect_error else "result", resp
+                )
                 return resp.get("result")
             self.acknowledge(resp)
 
     def test_all_actions_and_private_view(self):
         self.call("list_scopes", identity="other", expect_error=True)
         dm = self.call("open_dm", peer=B)["scope_id"]
-        first = self.call("send_message", scope_id=dm, content={"text": "第一条"}, idempotency_key="one")
-        self.assertEqual(self.call("get_message", message_id=first["message_id"])["author"], A)
-        self.assertEqual(self.call("read_history", scope_id=dm)["messages"][0]["content"], {"text": "第一条"})
+        first = self.call(
+            "send_message",
+            scope_id=dm,
+            content={"text": "第一条"},
+            idempotency_key="one",
+        )
+        self.assertEqual(
+            self.call("get_message", message_id=first["message_id"])["author"], A
+        )
+        self.assertEqual(
+            self.call("read_history", scope_id=dm)["messages"][0]["content"],
+            {"text": "第一条"},
+        )
         group = self.call("create_group", title="test", members=[B])["scope_id"]
         self.assertEqual(len(self.call("list_scopes")["scopes"]), 2)
         self.assertEqual(self.call("get_scope", scope_id=group)["kind"], "group")
@@ -141,14 +154,33 @@ class Adapter(unittest.TestCase):
         self.assertEqual(self.events[0]["payload"], first)
 
     def test_lost_publication_replays_same_event_before_progress(self):
-        one = self.call("send_message", to=B, content="not forwarded", idempotency_key="original")
+        def subscription(predicate):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                with closing(sqlite3.connect(self.chat_db)) as db:
+                    current = db.execute(
+                        "SELECT cursor,inflight,last_ack FROM subscriptions"
+                    ).fetchone()
+                if current and predicate(current):
+                    return current
+                time.sleep(0.02)
+            self.fail("missing subscription state")
+
+        subscription(lambda row: row == (0, None, None))
+        one = self.call(
+            "send_message", to=B, content="not forwarded", idempotency_key="original"
+        )
         event = self.replies.get(timeout=3)
         self.assertEqual(event["payload"], one)
+        _, inflight, _ = subscription(
+            lambda row: row[0] == 0 and row[1] and row[2] is None
+        )
         self.close(self.worker)
         self.start()
         replay = self.replies.get(timeout=3)
         self.assertEqual(event["event_id"], replay["event_id"])
         self.acknowledge(replay)
+        subscription(lambda row: row == (1, None, inflight))
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             with closing(sqlite3.connect(self.db)) as db:

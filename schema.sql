@@ -26,6 +26,16 @@ CREATE TABLE IF NOT EXISTS events (
  event TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS scope_events ON events(scope,seq);
+CREATE TABLE IF NOT EXISTS chat_runtime (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ mode TEXT NOT NULL CHECK(mode IN ('sqlite','core')),
+ ready INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+ actor TEXT NOT NULL, scope TEXT NOT NULL, name TEXT NOT NULL,
+ generation TEXT NOT NULL, cursor INTEGER NOT NULL, inflight TEXT, last_ack TEXT,
+ PRIMARY KEY(actor,scope,name)
+);
 CREATE TABLE IF NOT EXISTS membership_receipts (
  caller TEXT NOT NULL, action TEXT NOT NULL, key TEXT NOT NULL,
  fingerprint TEXT NOT NULL, result TEXT NOT NULL,

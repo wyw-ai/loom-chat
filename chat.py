@@ -69,17 +69,138 @@ def open_db(path):
     return db
 
 
-def initialize(path):
+def initialize(path, store=None):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    db = open_db(path)
+    db = store.open(path) if store else open_db(path)
     try:
         db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+        if store:
+            store.call("init")
+        mode = "core" if store else "sqlite"
+        # Already committed events in a pre-subscription database were live
+        # before this cutover. Never replay the entire archive into a gateway.
+        db.execute("""INSERT OR IGNORE INTO chat_runtime
+                   VALUES(1,?,(SELECT COALESCE(MAX(seq),0) FROM events))""", (mode,))
+        if db.execute("SELECT mode FROM chat_runtime WHERE singleton=1").fetchone()[0] != mode:
+            raise RuntimeError("Chat store mode mismatch")
     finally:
         db.close()
 
 
 def locator(msg):
     return {k: msg[k] for k in ("message_id", "scope_id", "position")}
+
+
+def ready(chat):
+    return chat.one("SELECT ready FROM chat_runtime WHERE singleton=1")[0]
+
+
+def events(chat, scope, after, end):
+    if scope:
+        return chat.db.execute(
+            "SELECT * FROM events WHERE scope=? AND seq>? AND seq<=? ORDER BY seq LIMIT 100",
+            (scope, after, end),
+        ).fetchall()
+    return chat.db.execute(
+        "SELECT * FROM events WHERE seq>? AND seq<=? ORDER BY seq LIMIT 100", (after, end)
+    ).fetchall()
+
+
+class Subscription:
+    """One durable, actor-bound delivery at a time. Connections can be replaced."""
+
+    def __init__(self, chat, name, scope=None):
+        self.chat = chat
+        self.scope = None if scope is None else text(scope)
+        self.key = (chat.caller, self.scope or "", text(name, 128))
+
+    def state(self, generation):
+        record = self.chat.one(
+            "SELECT * FROM subscriptions WHERE actor=? AND scope=? AND name=?", *self.key
+        )
+        check(record and record["generation"] == generation, 409, "subscription replaced")
+        return record
+
+    def claim(self):
+        db = self.chat.db
+        generation = ident("stream")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if self.scope:
+                self.chat.verify(self.scope, "read")
+            # First connection: start live, use history for prior messages.
+            # On takeover retain both the cursor and the exact in-flight ID.
+            db.execute(
+                """INSERT INTO subscriptions(actor,scope,name,generation,cursor)
+                   VALUES(?,?,?,?,(SELECT COALESCE(MAX(seq),0) FROM events))
+                   ON CONFLICT(actor,scope,name) DO UPDATE SET generation=excluded.generation""",
+                (*self.key, generation),
+            )
+            db.commit()
+            return generation
+        except BaseException:
+            db.rollback()
+            raise
+
+    def next_event(self, generation, sent):
+        chat, db = self.chat, self.chat.db
+        state = self.state(generation)
+        if self.scope:
+            chat.verify(self.scope, "read")
+        if (sent and state["inflight"] == sent) or ready(chat) <= state["cursor"]:
+            return None
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            state = self.state(generation)
+            end = ready(chat)
+            rows = events(chat, self.scope, state["cursor"], end)
+            item, cursor = None, state["cursor"]
+            for row in rows:
+                try:
+                    chat.verify(row["scope"], "read")
+                except Error:
+                    if self.scope:
+                        raise
+                    # All-scope subscriptions skip unreadable events, even
+                    # when they were visible at the time of a previous push.
+                    cursor = row["seq"]
+                    continue
+                item = row
+                break
+            if not item and len(rows) < 100:
+                cursor = end
+            db.execute(
+                "UPDATE subscriptions SET cursor=?,inflight=? WHERE actor=? AND scope=? AND name=?",
+                (cursor, item["event_id"] if item else None, *self.key),
+            )
+            db.commit()
+            return item
+        except BaseException:
+            db.rollback()
+            raise
+
+    @classmethod
+    def acknowledge(cls, chat, args):
+        fields(args, "subscription generation event_id", "scope_id")
+        sub = cls(chat, args["subscription"], args.get("scope_id"))
+        eid = text(args["event_id"])
+        chat.db.execute("BEGIN IMMEDIATE")
+        try:
+            state = sub.state(text(args["generation"]))
+            check(eid in (state["inflight"], state["last_ack"]), 409, "unexpected event")
+            event = chat.one("SELECT scope,seq FROM events WHERE event_id=?", eid)
+            chat.verify(event["scope"], "read")
+            if state["inflight"] == eid:
+                chat.db.execute(
+                    """UPDATE subscriptions SET cursor=?,inflight=NULL,last_ack=?
+                       WHERE actor=? AND scope=? AND name=?""",
+                    (event["seq"], eid, *sub.key),
+                )
+            chat.db.commit()
+            return {"event_id": eid, "acknowledged": True}
+        except BaseException:
+            chat.db.rollback()
+            raise
 
 
 class Chat:
@@ -364,4 +485,10 @@ class Chat:
                      occurred_at=now, payload=locator(message))
         self.db.execute("INSERT INTO events(event_id,scope,message_id,event) VALUES(?,?,?,?)",
                         (event["event_id"],scope,mid,dump(event)))
+        mode = self.one("SELECT mode FROM chat_runtime WHERE singleton=1")[0]
+        if mode == "core":
+            check(hasattr(self.db, "append_event"), 503, "embedded storage required")
+            self.db.append_event(event)
+        else:
+            self.db.execute("UPDATE chat_runtime SET ready=last_insert_rowid() WHERE singleton=1")
         return locator(message)
