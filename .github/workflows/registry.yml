@@ -1,0 +1,49 @@
+name: Publish OI Registry packages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/registry*.yml
+      - apps/**
+      - '!apps/**/tests/**'
+      - '!apps/**/*_test.go'
+      - internal/protocol/**
+      - go.mod
+      - go.sum
+      - scripts/workspace/bundle.yaml
+      - scripts/registry/**
+      - shared/**
+      - oiapp/**
+      - app/**
+      - one_evals/**
+      - cases/**
+      - scenarios/**
+      - app.yaml
+      - worker.py
+      - oiapp.py
+      - memory_use.py
+      - memorylib/**
+      - tools/**
+      - core/**
+      - LICENSE
+      - THIRD_PARTY_NOTICES.md
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  registry:
+    if: github.repository_owner == 'wyw-ai' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep each native Browser package independent of the cross-build.
+        target: ${{ fromJSON(github.repository == 'wyw-ai/loom-oi' && '["packages","linux","windows"]' || '["packages"]') }}
+    # The called workflow narrows this permission to its upload job.
+    permissions:
+      contents: read
+      id-token: write
+    uses: wyw-ai/loom-devops-use/.github/workflows/registry-build.yml@main
+    with:
+      target: ${{ matrix.target }}
