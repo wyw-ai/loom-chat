@@ -9,12 +9,14 @@ import os
 import re
 import select
 import socket
-import sqlite3
 import sys
 import threading
 import time
 from urllib.parse import urlsplit, parse_qs
 
+import psycopg
+
+from event_bus import event_bus
 from chat import ACTIONS, Chat, Error, Subscription, actor, check, dump, events, initialize, open_db, ready
 
 
@@ -91,15 +93,13 @@ class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
         self.connection.settimeout(10)
         if self.command == "GET" and self.path == "/health":
-            if hasattr(self.server, "worker") and (
-                not self.server.worker.is_alive() or not self.server.healthy
-            ):
+            if not self.server.relay.healthy():
                 return self.send_json(503, {"status":"dispatch unavailable"})
             return self.send_json(200, {"status":"ok"})
         db = None
         try:
             caller = self.principal()
-            db = getattr(self.server, "open_db", open_db)(self.server.database)
+            db = open_db(self.server.database)
             chat = Chat(db, caller)
             proof = None
             if "X-Loom-Delegation" in self.headers:
@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(exc.status, {"error":str(exc)})
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             self.send_json(400, {"error":"invalid input"})
-        except sqlite3.Error:
+        except psycopg.Error:
             self.send_json(503, {"error":"storage unavailable"})
         except (ConnectionError, socket.timeout):
             pass
@@ -216,33 +216,12 @@ class Handler(BaseHTTPRequestHandler):
                     if hasattr(self.server, "available"):
                         with self.server.available:
                             if stopping is None or not stopping.is_set():
-                                self.server.available.wait(.25)
+                                self.server.available.wait(1)
                     else:
                         time.sleep(.1)
-        except (Error, sqlite3.Error, ConnectionError, socket.timeout):
+        except (Error, psycopg.Error, ConnectionError, socket.timeout):
             # Headers already went out. Close instead of appending an HTTP error.
             return
-
-
-def dispatch(server, store, stop):
-    db = store.open(server.database)
-    try:
-        while not stop.is_set():
-            server.pending.clear()
-            try:
-                count = store.call("dispatch")
-            except sqlite3.Error:
-                server.healthy = False
-                stop.wait(1)
-                continue
-            server.healthy = True
-            if count:
-                with server.available:
-                    server.available.notify_all()
-            else:
-                server.pending.wait(.5)
-    finally:
-        db.close()
 
 
 def shutdown_on_eof(server):
@@ -252,51 +231,39 @@ def shutdown_on_eof(server):
     server.shutdown()
 
 
-def serve(db, port, token, issuer, additional=None, core_library=None, *, stop_on_eof=False):
+def serve(db, port, token, issuer, additional=None, *, stop_on_eof=False):
     credentials = authorities(issuer, token, additional)
-    store = None
-    if core_library:
-        from core_db import Store
-        store = Store(core_library)
-    initialize(db, store)
+    if os.getenv("LOOM_EVENT_BUS", "redis") != "redis":
+        raise SystemExit("Chat requires LOOM_EVENT_BUS=redis")
+    initialize(db)
     with ThreadingHTTPServer(("127.0.0.1",port), Handler) as server:
-        # server_close joins non-daemon handlers. Each handler closes its own
-        # SQLite connection in finally, including a long-lived subscription.
         server.daemon_threads = False
         server.stopping = threading.Event()
         server.database = db
         server.authorities = credentials
         server.available = threading.Condition()
-        if store:
-            server.open_db = store.open
-            server.pending = threading.Event()
-            server.healthy = False
-            server.worker = threading.Thread(target=dispatch, args=(server, store, server.stopping))
-            server.worker.start()
-        try:
-            if stop_on_eof:
-                threading.Thread(target=shutdown_on_eof, args=(server,), daemon=True).start()
-            print(f"Loom Chat listening on http://127.0.0.1:{server.server_port}", flush=True)
-            server.serve_forever(poll_interval=.05 if stop_on_eof else .5)
-        finally:
-            server.stopping.set()
-            with server.available:
-                server.available.notify_all()
-            if store:
-                server.pending.set()
-                server.worker.join()
+        with event_bus(server, os.getenv("LOOM_REDIS_URL"), os.getenv("LOOM_REDIS_STREAM")):
+            try:
+                if stop_on_eof:
+                    threading.Thread(target=shutdown_on_eof, args=(server,), daemon=True).start()
+                print(f"Loom Chat listening on http://127.0.0.1:{server.server_port}", flush=True)
+                server.serve_forever(poll_interval=.05 if stop_on_eof else .5)
+            finally:
+                server.stopping.set()
+                with server.available:
+                    server.available.notify_all()
 
 
 if __name__ == "__main__":
     if os.name != "nt":
         os.umask(0o077)
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("--db",required=True)
     args.add_argument("--port",type=int,default=7841)
     args.add_argument("--stop-on-stdin-eof", action="store_true",
                       help="Drain requests and close storage when the parent closes stdin")
-    args.add_argument("--core-library", default=os.getenv("LOOM_CHAT_CORE_LIBRARY"),
-                      help="Path to the local loom-chat-core dynamic library")
     opts = args.parse_args()
-    serve(opts.db,opts.port,os.getenv("ONE_CHAT_TOKEN"),os.getenv("ONE_ISSUER"),
-          os.getenv("LOOM_CHAT_ISSUERS_JSON"), opts.core_library, stop_on_eof=opts.stop_on_stdin_eof)
+    try:
+        serve(os.getenv("LOOM_DATABASE_URL"), opts.port, os.getenv("ONE_CHAT_TOKEN"), os.getenv("ONE_ISSUER"),
+              os.getenv("LOOM_CHAT_ISSUERS_JSON"), stop_on_eof=opts.stop_on_stdin_eof)
+    except (ValueError, psycopg.Error, OSError) as exc:
+        raise SystemExit(f"Chat startup failed ({type(exc).__name__}). Check PostgreSQL, Redis and port settings.") from None

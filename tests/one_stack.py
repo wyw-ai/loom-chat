@@ -3,8 +3,8 @@
 Use sibling One and RA debug builds. Only the language model is a fixture.
 """
 
-import argparse
 import base64
+import os
 from contextlib import ExitStack, closing
 from hashlib import sha256
 import json
@@ -17,33 +17,45 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 from urllib.error import HTTPError
+from unittest.mock import patch
+
+import psycopg
+import redis
+from pg_fixture import isolated_database
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent / "loom-one/tests"))
-from one_ra_e2e import EXE, Client, Model, Service, endpoint, wait_for
-from life_e2e import port
-from host_tools import configure
+from one_ra_e2e import EXE, Client, Model, Service, endpoint, wait_for  # noqa: E402
+from life_e2e import port  # noqa: E402
+from host_tools import configure  # noqa: E402
 
 
 def identity(issuer, name):
     return {"issuer": issuer, "subject": name}
 
 
-def exercise(root, stack, library):
+def exercise(root, stack):
+    ra_database = isolated_database(stack)
+    database = isolated_database(stack)
+    bus = {key: os.environ[key] for key in ("LOOM_REDIS_URL", "LOOM_REDIS_STREAM", "LOOM_EVENT_BUS")}
     provider = endpoint(stack, Model)
     provider.calls, provider.wakeup = [], False
     provider.started, provider.release = threading.Event(), threading.Event()
     stack.callback(provider.release.set)
     bearer, token, attention, other = [secrets.token_hex(32) for _ in range(4)]
-    ra_bin = ROOT.parent / "loom-remote-agent/target/debug" / ("loom-harness" + EXE)
-    one_bin = ROOT.parent / "loom-one/target/debug" / ("loom-one" + EXE)
+    ra_bin = os.getenv("LOOM_TEST_RA") or ROOT.parent / "loom-remote-agent/target/debug" / (
+        "loom-harness" + EXE
+    )
+    one_bin = os.getenv("LOOM_TEST_ONE") or ROOT.parent / "loom-one/target/debug" / ("loom-one" + EXE)
     ra = Service(
         root,
         shutil.copy2(ra_bin, root),
         "ra",
         {
             "LOOM_HOME": str(root / "ra"),
-            "LOOM_EVENT_BUS": "local",
+            "LOOM_DATABASE_URL": ra_database,
+            "LOOM_NAMESPACE": "test-ra",
+            **bus,
             "LOOM_DEFAULT_MODEL": "fixture",
             "LOOM_AUTH_JSON": json.dumps({bearer: {"owner": "one"}}),
             "LOOM_MODEL_ROUTES": json.dumps(
@@ -74,12 +86,12 @@ def exercise(root, stack, library):
             "ONE_DAILY_REVIEWS": "8",
         },
     )
-    (cmd, env), _ = configure(root, one.env, ra.env, port(), port(), progressive=True)
-    if library:
-        cmd.extend(["--core-library", str(library.resolve(strict=True))])
-    env.update(
-        LOOM_CHAT_ISSUERS_JSON=json.dumps({"peer.test": "TEST_PEER"}), TEST_PEER=other
-    )
+    with patch.dict(os.environ, ONE_CHAT_DATABASE_URL=database):
+        (cmd, env), _ = configure(root, one.env, ra.env, port(), port(), progressive=True)
+    assert env["LOOM_DATABASE_URL"] == database
+    assert all(env[key] == value for key, value in bus.items())
+    env["PYTHONPATH"] = os.getenv("PYTHONPATH", "")
+    env.update(LOOM_CHAT_ISSUERS_JSON=json.dumps({"peer.test": "TEST_PEER"}), TEST_PEER=other)
     stack.callback(ra.stop)
     stack.callback(one.stop)
     ra.start()
@@ -106,8 +118,7 @@ def exercise(root, stack, library):
                 **{
                     k: v
                     for k, v in ra.env.items()
-                    if k.upper()
-                    in ("SYSTEMROOT", "PATH", "TEMP", "TMP", "TMPDIR", "WINDIR")
+                    if k.upper() in ("SYSTEMROOT", "PATH", "TEMP", "TMP", "TMPDIR", "WINDIR")
                 },
                 **env,
             },
@@ -127,17 +138,11 @@ def exercise(root, stack, library):
         return proc
 
     chat_proc = boot()
-    group = reader.api(
-        "action/create_group", dict(title="test", members=[peer, namesake])
-    )["scope_id"]
+    group = reader.api("action/create_group", dict(title="test", members=[peer, namesake]))["scope_id"]
     question = reader.api("action/send_message", dict(scope_id=group, content="tempo?"))
     reply = dict(reply_to=question["message_id"])
-    wrong = chat(namesake).api(
-        "action/send_message", dict(reply, content="wrong-issuer")
-    )
-    route = dict(
-        scope=group, receiver="inbox", author=peer, question=question["message_id"]
-    )
+    wrong = chat(namesake).api("action/send_message", dict(reply, content="wrong-issuer"))
+    route = dict(scope=group, receiver="inbox", author=peer, question=question["message_id"])
     one.env["ONE_ATTENTION_JSON"] = json.dumps({"tempo": route})
     one.start()
     proxy = Client(one.url, attention)
@@ -148,9 +153,7 @@ def exercise(root, stack, library):
     def submit(locator):
         key = sha256(("tempo/" + locator["message_id"]).encode()).hexdigest()
         content = json.dumps(dict(purpose_ref="tempo", message=locator))
-        with proxy.request(
-            "/internal/attention", dict(occasion_key=key, content=content)
-        ) as res:
+        with proxy.request("/internal/attention", dict(occasion_key=key, content=content)) as res:
             return key, json.load(res)["delivery_id"]
 
     try:
@@ -202,35 +205,34 @@ def exercise(root, stack, library):
     one.start()
 
     def finished():
-        with proxy.request(
-            "/internal/attention/status", dict(occasion_key=receipt[0])
-        ) as res:
+        with proxy.request("/internal/attention/status", dict(occasion_key=receipt[0])) as res:
             status = json.load(res)
             return status if status["state"] == "completed" else None
 
     status = wait_for("RA completed", finished, 25)
     assert status["delivery_id"] == receipt[1]
-    assert (
-        Client(ra.url, bearer).api("runs/" + status["ra"]["run_id"])["status"]
-        == "completed"
-    )
-    assert "peer-confirmed-tempo" in str(provider.calls) and "wrong-issuer" not in str(
-        provider.calls
-    )
+    assert Client(ra.url, bearer).api("runs/" + status["ra"]["run_id"])["status"] == "completed"
+    assert "peer-confirmed-tempo" in str(provider.calls) and "wrong-issuer" not in str(provider.calls)
     with closing(sqlite3.connect(root / "one.sqlite")) as db:
         assert db.execute("SELECT COUNT(*) FROM attention").fetchone() == (1,)
-        assert db.execute(
-            "SELECT COUNT(*) FROM turns WHERE turn_id LIKE 'attention-%'"
-        ).fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM turns WHERE turn_id LIKE 'attention-%'").fetchone() == (1,)
     assert web.api("messages?after=0")["messages"] == []
+    with redis.Redis.from_url(bus["LOOM_REDIS_URL"], decode_responses=True) as client:
+        with psycopg.connect(database) as pg:
+            ids = {r[0] for r in pg.execute("SELECT id FROM core_events WHERE ns='chat'")}
+
+        def both_hosts():
+            rows = client.xrange(bus["LOOM_REDIS_STREAM"])
+            assert all(set(fields) == {"event_id"} for _, fields in rows)
+            refs = {fields["event_id"] for _, fields in rows}
+            return ids and ids < refs
+
+        wait_for("Chat and RA on one Core Stream", both_hosts)
     print(
         "PASS two Chat issuers, rejected namesake, lost ACK, Chat and One restart, one private completed RA run"
     )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-library", type=Path)
-    args = parser.parse_args()
     with TemporaryDirectory() as tmp, ExitStack() as stack:
-        exercise(Path(tmp), stack, args.core_library)
+        exercise(Path(tmp), stack)

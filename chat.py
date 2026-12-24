@@ -1,10 +1,12 @@
-"""Loom Chat. SQLite is authoritative for membership, author, sequence and receipts."""
+"""Loom Chat. PostgreSQL is authoritative for membership, author, sequence and receipts."""
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
-import sqlite3
 import uuid
+
+import psycopg
+from psycopg.rows import dict_row
 
 
 ACTIONS = ("list_scopes", "get_scope", "open_dm", "send_message", "get_message", "read_history",
@@ -62,29 +64,19 @@ def ident(prefix):
     return prefix + "_" + uuid.uuid4().hex
 
 
-def open_db(path):
-    db = sqlite3.connect(path, isolation_level=None, timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+def open_db(database):
+    if not database or not database.startswith(("postgresql://", "postgres://")):
+        raise ValueError("Configure LOOM_DATABASE_URL for a dedicated Chat PostgreSQL database")
+    return psycopg.connect(database, autocommit=True, row_factory=dict_row,
+                           connect_timeout=4, application_name="loom-chat")
 
 
-def initialize(path, store=None):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    db = store.open(path) if store else open_db(path)
-    try:
-        db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
-        if store:
-            store.call("init")
-        mode = "core" if store else "sqlite"
-        # Already committed events in a pre-subscription database were live
-        # before this cutover. Never replay the entire archive into a gateway.
-        db.execute("""INSERT OR IGNORE INTO chat_runtime
-                   VALUES(1,?,(SELECT COALESCE(MAX(seq),0) FROM events))""", (mode,))
-        if db.execute("SELECT mode FROM chat_runtime WHERE singleton=1").fetchone()[0] != mode:
-            raise RuntimeError("Chat store mode mismatch")
-    finally:
-        db.close()
+def initialize(database):
+    with open_db(database) as db, db.transaction():
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended('loom.chat.schema', 0))")
+        db.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+        if db.execute("SELECT v FROM core_version WHERE ns='chat'").fetchone()["v"] != 1:
+            raise RuntimeError("unsupported Chat journal version")
 
 
 def locator(msg):
@@ -92,17 +84,17 @@ def locator(msg):
 
 
 def ready(chat):
-    return chat.one("SELECT ready FROM chat_runtime WHERE singleton=1")[0]
+    return chat.one("SELECT ready FROM chat_runtime WHERE singleton=1")["ready"]
 
 
 def events(chat, scope, after, end):
     if scope:
         return chat.db.execute(
-            "SELECT * FROM events WHERE scope=? AND seq>? AND seq<=? ORDER BY seq LIMIT 100",
+            "SELECT * FROM events WHERE scope=%s AND seq>%s AND seq<=%s ORDER BY seq LIMIT 100",
             (scope, after, end),
         ).fetchall()
     return chat.db.execute(
-        "SELECT * FROM events WHERE seq>? AND seq<=? ORDER BY seq LIMIT 100", (after, end)
+        "SELECT * FROM events WHERE seq>%s AND seq<=%s ORDER BY seq LIMIT 100", (after, end)
     ).fetchall()
 
 
@@ -114,9 +106,10 @@ class Subscription:
         self.scope = None if scope is None else text(scope)
         self.key = (chat.caller, self.scope or "", text(name, 128))
 
-    def state(self, generation):
+    def state(self, generation, *, lock=False):
         record = self.chat.one(
-            "SELECT * FROM subscriptions WHERE actor=? AND scope=? AND name=?", *self.key
+            "SELECT * FROM subscriptions WHERE actor=%s AND scope=%s AND name=%s"
+            + (" FOR UPDATE" if lock else ""), *self.key
         )
         check(record and record["generation"] == generation, 409, "subscription replaced")
         return record
@@ -124,7 +117,7 @@ class Subscription:
     def claim(self):
         db = self.chat.db
         generation = ident("stream")
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN")
         try:
             if self.scope:
                 self.chat.verify(self.scope, "read")
@@ -132,7 +125,7 @@ class Subscription:
             # On takeover retain both the cursor and the exact in-flight ID.
             db.execute(
                 """INSERT INTO subscriptions(actor,scope,name,generation,cursor)
-                   VALUES(?,?,?,?,(SELECT COALESCE(MAX(seq),0) FROM events))
+                   VALUES(%s,%s,%s,%s,(SELECT COALESCE(MAX(seq),0) FROM events))
                    ON CONFLICT(actor,scope,name) DO UPDATE SET generation=excluded.generation""",
                 (*self.key, generation),
             )
@@ -149,9 +142,9 @@ class Subscription:
             chat.verify(self.scope, "read")
         if (sent and state["inflight"] == sent) or ready(chat) <= state["cursor"]:
             return None
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN")
         try:
-            state = self.state(generation)
+            state = self.state(generation, lock=True)
             end = ready(chat)
             rows = events(chat, self.scope, state["cursor"], end)
             item, cursor = None, state["cursor"]
@@ -170,7 +163,7 @@ class Subscription:
             if not item and len(rows) < 100:
                 cursor = end
             db.execute(
-                "UPDATE subscriptions SET cursor=?,inflight=? WHERE actor=? AND scope=? AND name=?",
+                "UPDATE subscriptions SET cursor=%s,inflight=%s WHERE actor=%s AND scope=%s AND name=%s",
                 (cursor, item["event_id"] if item else None, *self.key),
             )
             db.commit()
@@ -184,16 +177,16 @@ class Subscription:
         fields(args, "subscription generation event_id", "scope_id")
         sub = cls(chat, args["subscription"], args.get("scope_id"))
         eid = text(args["event_id"])
-        chat.db.execute("BEGIN IMMEDIATE")
+        chat.db.execute("BEGIN")
         try:
-            state = sub.state(text(args["generation"]))
+            state = sub.state(text(args["generation"]), lock=True)
             check(eid in (state["inflight"], state["last_ack"]), 409, "unexpected event")
-            event = chat.one("SELECT scope,seq FROM events WHERE event_id=?", eid)
+            event = chat.one("SELECT scope,seq FROM events WHERE event_id=%s", eid)
             chat.verify(event["scope"], "read")
             if state["inflight"] == eid:
                 chat.db.execute(
-                    """UPDATE subscriptions SET cursor=?,inflight=NULL,last_ack=?
-                       WHERE actor=? AND scope=? AND name=?""",
+                    """UPDATE subscriptions SET cursor=%s,inflight=NULL,last_ack=%s
+                       WHERE actor=%s AND scope=%s AND name=%s""",
                     (event["seq"], eid, *sub.key),
                 )
             chat.db.commit()
@@ -226,11 +219,17 @@ class Chat:
         self.delegated = delegated
         read = action in ("get_scope", "list_scopes", "get_message", "read_history", "get_receipt", "get_authorization")
         # A concurrent remove/permission change and send have an unambiguous order.
-        self.db.execute("BEGIN" if read else "BEGIN IMMEDIATE")
+        self.db.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" if read else "BEGIN")
         try:
             if key:
+                # Claim the caller's idempotency key before looking up a saved result.
+                self.db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))",
+                                (dump([self.caller, action, key]),))
+            if not read and action not in ("create_group", "open_dm", "send_message"):
+                self.lock_scope(text(args.get("scope_id")))
+            if key:
                 fingerprint = sha256(dump(args).encode()).hexdigest()
-                saved = self.one("SELECT * FROM membership_receipts WHERE caller=? AND action=? AND key=?",
+                saved = self.one("SELECT * FROM membership_receipts WHERE caller=%s AND action=%s AND key=%s",
                                  self.caller, action, key)
                 if saved:
                     prior = json.loads(saved["result"])
@@ -240,7 +239,7 @@ class Chat:
                     return prior
             result = getattr(self, action)(args)
             if key:
-                self.db.execute("INSERT INTO membership_receipts VALUES(?,?,?,?,?)",
+                self.db.execute("INSERT INTO membership_receipts VALUES(%s,%s,%s,%s,%s)",
                                 (self.caller,action,key,fingerprint,dump(result)))
             self.db.commit()
             return result
@@ -248,8 +247,12 @@ class Chat:
             self.db.rollback()
             raise
 
+    def lock_scope(self, scope):
+        # Serialize changes to a single membership, delegation and position domain.
+        check(self.one("SELECT id FROM scopes WHERE id=%s FOR UPDATE", scope), 404, "not found")
+
     def member(self, scope, who):
-        return self.one("SELECT * FROM members WHERE scope=? AND actor=? AND active=1", scope, who)
+        return self.one("SELECT * FROM members WHERE scope=%s AND actor=%s AND active=1", scope, who)
 
     def verify(self, scope, right, who=None):
         m = self.member(text(scope), who or self.caller)
@@ -258,7 +261,7 @@ class Chat:
 
     def group(self, scope, right):
         me = self.verify(scope, right)
-        check(self.one("SELECT pair FROM scopes WHERE id=?", scope)["pair"] is None)
+        check(self.one("SELECT pair FROM scopes WHERE id=%s", scope)["pair"] is None)
         return set(json.loads(me["rights"]))
 
     @staticmethod
@@ -267,18 +270,18 @@ class Chat:
                 "active": bool(m["active"]), "revision": m["revision"]}
 
     def put_member(self, scope, who, rights, active=True):
-        self.db.execute("""INSERT INTO members VALUES(?,?,?,?,1)
+        self.db.execute("""INSERT INTO members VALUES(%s,%s,%s,%s,1)
             ON CONFLICT(scope,actor) DO UPDATE SET rights=excluded.rights,
               active=excluded.active,revision=members.revision+1""",
                         (scope, who, dump(sorted(rights)), int(active)))
-        row = self.one("SELECT * FROM members WHERE scope=? AND actor=?", scope, who)
+        row = self.one("SELECT * FROM members WHERE scope=%s AND actor=%s", scope, who)
         return {"scope_id": scope, **self.describe(row)}
 
     def info(self, scope):
         me = self.verify(scope, "read")
-        s = self.one("SELECT * FROM scopes WHERE id=?", scope)
+        s = self.one("SELECT * FROM scopes WHERE id=%s", scope)
         members = []
-        for row in self.db.execute("SELECT * FROM members WHERE scope=? AND active=1 ORDER BY actor", (scope,)):
+        for row in self.db.execute("SELECT * FROM members WHERE scope=%s AND active=1 ORDER BY actor", (scope,)):
             if row["actor"] == self.caller or "manage" in json.loads(me["rights"]):
                 members.append(self.describe(row))
             else:
@@ -293,7 +296,7 @@ class Chat:
         cursor = text(args["cursor"]) if "cursor" in args else ""
         values = []
         for m in self.db.execute("""SELECT scope,rights FROM members
-                WHERE actor=? AND active=1 AND scope>? ORDER BY scope""", (self.caller, cursor)):
+                WHERE actor=%s AND active=1 AND scope>%s ORDER BY scope""", (self.caller, cursor)):
             if "read" not in json.loads(m["rights"]):
                 continue
             item = self.info(m["scope"])
@@ -311,12 +314,15 @@ class Chat:
     def dm(self, first, second, create):
         check(first != second)
         pair = dump(sorted([first, second]))
-        row = self.one("SELECT id FROM scopes WHERE pair=?", pair)
+        row = self.one("SELECT id FROM scopes WHERE pair=%s", pair)
         if row:
             return row["id"]
         check(create, 404, "not found")
         scope = ident("scope")
-        self.db.execute("INSERT INTO scopes(id,pair,title) VALUES(?,?,'')", (scope, pair))
+        inserted = self.one("INSERT INTO scopes(id,pair,title) VALUES(%s,%s,'') "
+                            "ON CONFLICT(pair) DO NOTHING RETURNING id", scope, pair)
+        if not inserted:
+            return self.one("SELECT id FROM scopes WHERE pair=%s", pair)["id"]
         for who in (first, second):
             self.put_member(scope, who, BASIC)
         return scope
@@ -329,7 +335,7 @@ class Chat:
         fields(args, "title", "members")
         initial = actors(args.get("members", []))
         scope = ident("scope")
-        self.db.execute("INSERT INTO scopes(id,title) VALUES(?,?)", (scope, text(args["title"], 200)))
+        self.db.execute("INSERT INTO scopes(id,title) VALUES(%s,%s)", (scope, text(args["title"], 200)))
         self.put_member(scope, self.caller, ALL)
         for who in initial:
             if who != self.caller:
@@ -368,13 +374,13 @@ class Chat:
 
     def leave_group(self, args):
         scope = text(fields(args, "scope_id")["scope_id"])
-        check(self.member(scope, self.caller) and self.one("SELECT pair FROM scopes WHERE id=?", scope)["pair"] is None,
+        check(self.member(scope, self.caller) and self.one("SELECT pair FROM scopes WHERE id=%s", scope)["pair"] is None,
               404, "not found")
         return self.put_member(scope, self.caller, [], False)
 
     def get_message(self, args):
         message_id = text(fields(args, "message_id")["message_id"])
-        row = self.one("SELECT * FROM messages WHERE id=?", message_id)
+        row = self.one("SELECT * FROM messages WHERE id=%s", message_id)
         check(row, 404, "not found")
         self.verify(row["scope"], "read")
         return json.loads(row["doc"])
@@ -384,9 +390,9 @@ class Chat:
         scope = text(args["scope_id"])
         self.verify(scope, "read")
         after, limit = number(args.get("after", 0)), number(args.get("limit", 40), 1, 100)
-        rows = self.db.execute("""SELECT doc FROM messages WHERE scope=? AND position>?
-                                  ORDER BY position LIMIT ?""", (scope, after, limit+1)).fetchall()
-        return {"messages": [json.loads(r[0]) for r in rows[:limit]], "has_more": len(rows) > limit}
+        rows = self.db.execute("""SELECT doc FROM messages WHERE scope=%s AND position>%s
+                                  ORDER BY position LIMIT %s""", (scope, after, limit+1)).fetchall()
+        return {"messages": [json.loads(r["doc"]) for r in rows[:limit]], "has_more": len(rows) > limit}
 
     def authorize(self, args):
         fields(args, "caller scope_id active expected_revision")
@@ -394,18 +400,18 @@ class Chat:
         check(caller != self.caller and type(args["active"]) is bool)
         if args["active"]:
             self.verify(scope, "send")
-        old = self.one("SELECT * FROM delegations WHERE author=? AND scope=? AND caller=?", self.caller, scope, caller)
+        old = self.one("SELECT * FROM delegations WHERE author=%s AND scope=%s AND caller=%s", self.caller, scope, caller)
         rev = number(args["expected_revision"])
         check((old["revision"] if old else 0) == rev, 409, "stale authorization")
         ref = old["id"] if old else ident("grant")
-        self.db.execute("""INSERT INTO delegations VALUES(?,?,?,?,?,?) ON CONFLICT(id)
+        self.db.execute("""INSERT INTO delegations VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(id)
             DO UPDATE SET revision=excluded.revision,active=excluded.active""",
                         (ref, scope, self.caller, caller, rev+1, int(args["active"])))
         return self.get_authorization({"ref": ref})
 
     def get_authorization(self, args):
         ref = text(fields(args, "ref")["ref"])
-        item = self.one("SELECT * FROM delegations WHERE id=? AND author=?", ref, self.caller)
+        item = self.one("SELECT * FROM delegations WHERE id=%s AND author=%s", ref, self.caller)
         check(item, 404, "not found")
         return {"ref": ref, "revision": item["revision"], "active": bool(item["active"]),
                 "scope_id": item["scope"], "caller": json.loads(item["caller"])}
@@ -414,7 +420,7 @@ class Chat:
         author, scope = self.caller, None
         if self.delegated:
             fields(self.delegated, "ref revision")
-            grant = self.one("SELECT * FROM delegations WHERE id=? AND caller=? AND active=1",
+            grant = self.one("SELECT * FROM delegations WHERE id=%s AND caller=%s AND active=1",
                              text(self.delegated["ref"]), self.caller)
             check(grant and number(self.delegated["revision"],1) == grant["revision"], 403, "delegation unavailable")
             author, scope = grant["author"], grant["scope"]
@@ -432,13 +438,13 @@ class Chat:
             check(not scope or scope == dm, 400, "inconsistent address")
             scope = dm
         self.verify(scope, "send", author)
-        pair = self.one("SELECT pair FROM scopes WHERE id=?", scope)["pair"]
+        pair = self.one("SELECT pair FROM scopes WHERE id=%s", scope)["pair"]
         destination = "dm:" + next(a for a in json.loads(pair) if a != author) if pair else "group:" + scope
         return author, scope, destination
 
     def receipt(self, destination, key, fingerprint=None):
         row = self.one("""SELECT s.fingerprint,m.doc,m.delegation FROM sends s JOIN messages m ON m.id=s.message_id
-            WHERE s.caller=? AND s.destination=? AND s.key=?""", self.caller, destination, text(key))
+            WHERE s.caller=%s AND s.destination=%s AND s.key=%s""", self.caller, destination, text(key))
         if row:
             check(row["delegation"] == dump(self.delegated), 409 if fingerprint else 404,
                   "idempotency conflict" if fingerprint else "not found")
@@ -456,6 +462,12 @@ class Chat:
     def send_message(self, args):
         fields(args, "content", "to scope_id reply_to mentions idempotency_key")
         author, scope, destination = self.address(args, True)
+        if "idempotency_key" in args:
+            self.db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 2))",
+                            (dump([self.caller, destination, text(args["idempotency_key"])]),))
+        self.lock_scope(scope)
+        # Revalidate the grant and membership after any concurrent change committed.
+        self.address(args, False)
         fingerprint = sha256(dump([author, self.delegated, scope, args["content"],
                                     args.get("reply_to"), args.get("mentions")]).encode()).hexdigest()
         if "idempotency_key" in args:
@@ -465,9 +477,9 @@ class Chat:
         if "mentions" in args:
             names = actors(args["mentions"])
             check(destination.startswith("group:") and names and all(self.member(scope, name) for name in names))
-        pos = self.one("SELECT last_position FROM scopes WHERE id=?", scope)[0] + 1
+        pos = self.one("SELECT last_position FROM scopes WHERE id=%s", scope)["last_position"] + 1
         number(pos, 1)
-        self.db.execute("UPDATE scopes SET last_position=? WHERE id=?", (pos,scope))
+        self.db.execute("UPDATE scopes SET last_position=%s WHERE id=%s", (pos,scope))
         now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
         message = dict(scope_id=scope, message_id=ident("msg"), position=pos, created_at=now,
                        author=json.loads(author), content=args["content"])
@@ -476,19 +488,16 @@ class Chat:
         if "reply_to" in args:
             message["reply_to_message_id"] = args["reply_to"]
         mid = message["message_id"]
-        self.db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)",
+        self.db.execute("INSERT INTO messages VALUES(%s,%s,%s,%s,%s,%s,%s)",
                         (mid, scope, pos, author, self.caller, dump(self.delegated), dump(message)))
         if "idempotency_key" in args:
-            self.db.execute("INSERT INTO sends VALUES(?,?,?,?,?)",
+            self.db.execute("INSERT INTO sends VALUES(%s,%s,%s,%s,%s)",
                             (self.caller,destination,args["idempotency_key"],fingerprint,mid))
         event = dict(type="message.created", event_id=ident("evt"), schema_version=1,
                      occurred_at=now, payload=locator(message))
-        self.db.execute("INSERT INTO events(event_id,scope,message_id,event) VALUES(?,?,?,?)",
-                        (event["event_id"],scope,mid,dump(event)))
-        mode = self.one("SELECT mode FROM chat_runtime WHERE singleton=1")[0]
-        if mode == "core":
-            check(hasattr(self.db, "append_event"), 503, "embedded storage required")
-            self.db.append_event(event)
-        else:
-            self.db.execute("UPDATE chat_runtime SET ready=last_insert_rowid() WHERE singleton=1")
+        seq = self.one("UPDATE chat_runtime SET ready=ready+1 WHERE singleton=1 RETURNING ready")["ready"]
+        body = dump(event)
+        self.db.execute("INSERT INTO events(seq,event_id,scope,message_id,event) VALUES(%s,%s,%s,%s,%s)",
+                        (seq,event["event_id"],scope,mid,body))
+        self.db.execute("INSERT INTO core_events(ns,id,body) VALUES('chat',%s,%s)", (event["event_id"], body))
         return locator(message)

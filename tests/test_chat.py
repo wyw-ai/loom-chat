@@ -1,8 +1,7 @@
 import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from pg_fixture import new_database
 from threading import Thread
 import unittest
 import urllib.request
@@ -20,9 +19,7 @@ def header(obj):
 
 class TestChat(unittest.TestCase):
     def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.path = Path(temp.name)/"chat.sqlite"
+        self.path = new_database(self)
         initialize(self.path)
 
     def call(self, actor, name, args, **opts):

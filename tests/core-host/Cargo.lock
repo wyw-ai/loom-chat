@@ -180,10 +180,8 @@ name = "chat-core-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "loom-core",
- "serde_json",
- "uuid",
+ "tokio",
 ]
 
 [[package]]

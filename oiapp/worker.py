@@ -1,9 +1,9 @@
-"""One OIC worker per trusted Chat receiver. No direct Chat database access."""
+"""One OIC worker per receiver. Only operator bindings and coverage use SQL directly."""
 
 import base64
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
-import sqlite3
+import os
 import sys
 import threading
 import time
@@ -12,6 +12,8 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from queue import Empty, Queue
+
+import psycopg
 
 ACTIONS = (
     "list_scopes",
@@ -31,7 +33,6 @@ ERRORS = (
     TypeError,
     LookupError,
     OSError,
-    sqlite3.Error,
     HTTPException,
     RecursionError,
     OverflowError,
@@ -53,6 +54,17 @@ def digest(*v):
     return sha256(dump(v).encode()).hexdigest()
 
 
+def service_url(cfg, name, env_var, schemes):
+    if name in cfg:
+        path = Path(cfg[name])
+        require(path.is_absolute())
+        value = path.read_text(encoding="utf-8").strip()
+    else:
+        value = os.getenv(env_var, "").strip()
+    require(value.startswith(schemes) and not any(c.isspace() for c in value))
+    return value
+
+
 class Adapter:
     def __init__(self, cfg):
         self.operator = cfg["operator"]
@@ -65,10 +77,15 @@ class Adapter:
         self.actor = base64.urlsafe_b64encode(dump(actor).encode()).decode().rstrip("=")
         require(cfg["deployment"] and cfg["view_id"])
         self.view = digest(cfg["deployment"], cfg["view_id"], actor)
-        self.path = Path(cfg["db"])
+        require("db" not in cfg)
+        self.database = service_url(
+            cfg,
+            "database_url_file",
+            "LOOM_DATABASE_URL",
+            ("postgresql://", "postgres://"),
+        )
         self.token = Path(cfg["token_file"])
-        require(self.path.is_absolute() and self.token.is_absolute())
-        self.path.parent.mkdir(exist_ok=True, parents=True)
+        require(self.token.is_absolute())
         self.port = cfg["port"]
         self.interval = cfg.get("reconcile_ms", 5000) / 1000
         require(
@@ -81,29 +98,79 @@ class Adapter:
         self.progress = threading.Event()
         self.end = threading.Event()
         self.pending = {}
-        with sqlite3.connect(self.path) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("""CREATE TABLE IF NOT EXISTS coverage(view TEXT,scope TEXT,position INTEGER,
-                          checked_at_ms INTEGER, gap TEXT,PRIMARY KEY(view,scope))""")
-            db.execute(
-                "INSERT OR IGNORE INTO coverage VALUES(?,'',0,0,'not checked')",
-                (self.view,),
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS operators(view TEXT PRIMARY KEY, identity TEXT NOT NULL)"
-            )
-            db.execute(
-                "INSERT OR IGNORE INTO operators VALUES(?,?)",
-                (self.view, self.operator),
-            )
+        self.lock_key = int.from_bytes(
+            bytes.fromhex(self.view[:16]), "big", signed=True
+        )
+
+    @contextmanager
+    def owner(self):
+        # Keep all coverage I/O on the lock session. A disconnected worker
+        # cannot reconnect and advance a replacement's position.
+        with psycopg.connect(
+            self.database,
+            autocommit=True,
+            connect_timeout=4,
+            application_name="loom-chat-oiapp",
+        ) as db:
             require(
                 db.execute(
-                    "SELECT identity FROM operators WHERE view=?", (self.view,)
+                    "SELECT pg_try_advisory_lock(%s)", (self.lock_key,)
                 ).fetchone()[0]
-                == self.operator
             )
+            with db.transaction():
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('loom.chat.schema', 0))"
+                )
+                db.execute("""CREATE TABLE IF NOT EXISTS coverage(
+                    view TEXT, scope TEXT, position BIGINT NOT NULL,
+                    checked_at_ms BIGINT NOT NULL, gap TEXT, PRIMARY KEY(view,scope))""")
+                db.execute("""CREATE TABLE IF NOT EXISTS operators(
+                    view TEXT PRIMARY KEY, identity TEXT NOT NULL)""")
+                db.execute(
+                    "INSERT INTO operators VALUES(%s,%s) ON CONFLICT DO NOTHING",
+                    (self.view, self.operator),
+                )
+                require(
+                    db.execute(
+                        "SELECT identity FROM operators WHERE view=%s", (self.view,)
+                    ).fetchone()[0]
+                    == self.operator
+                )
+                db.execute(
+                    "INSERT INTO coverage VALUES(%s,'',0,0,'not checked') ON CONFLICT DO NOTHING",
+                    (self.view,),
+                )
+            self._lease = db
+            yield
+
+    def check_owner(self):
+        # pg_locks splits a single bigint advisory key across two OIDs.
+        if (
+            self.end.is_set()
+            or not self._lease.execute(
+                """SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
+               AND locktype='advisory' AND mode='ExclusiveLock' AND granted AND objsubid=1
+               AND ((classid::bigint << 32) | objid::bigint)=%s""",
+                (self.lock_key,),
+            ).fetchone()
+        ):
+            raise psycopg.OperationalError("Chat view lock lost")
+
+    def watch_owner(self):
+        while not self.end.wait(1):
+            self.check_owner()
+
+    def background(self, task):
+        try:
+            task()
+        except psycopg.Error:
+            # The OIC input loop may block indefinitely on stdin. A failed
+            # lease must stop the entire worker, including a bundled server.
+            if not self.end.is_set():
+                os._exit(1)
 
     def headers(self):
+        self.check_owner()
         secret = self.token.read_text(encoding="ascii").strip()
         require(len(secret) >= 16 and not any(c.isspace() for c in secret))
         return {
@@ -136,6 +203,7 @@ class Adapter:
         raw = dump(frame)
         require(len(raw.encode()) < 1000000)
         with self.lock:
+            self.check_owner()
             print(raw, flush=True)
 
     def listen(self):
@@ -177,19 +245,18 @@ class Adapter:
         # subscription once contiguous coverage includes this exact position.
         scope, position = pointer["scope_id"], pointer["position"]
         until = time.monotonic() + 12
-        with closing(sqlite3.connect(self.path)) as db:
-            while not self.end.is_set():
-                self.progress.clear()
-                covered = db.execute(
-                    "SELECT position FROM coverage WHERE view=? AND scope=?",
-                    (self.view, scope),
-                ).fetchone()
-                if covered and covered[0] >= position:
-                    break
-                require(time.monotonic() < until)
-                self.progress.wait(0.5)
-            else:
-                return
+        while not self.end.is_set():
+            self.progress.clear()
+            covered = self._lease.execute(
+                "SELECT position FROM coverage WHERE view=%s AND scope=%s",
+                (self.view, scope),
+            ).fetchone()
+            if covered and covered[0] >= position:
+                break
+            require(time.monotonic() < until)
+            self.progress.wait(0.5)
+        else:
+            return
         msg = self.rpc("get_message", {"message_id": pointer["message_id"]})
         require(msg["scope_id"] == scope and msg["position"] == position)
         request = {"subscription": self.view, "generation": generation, "event_id": eid}
@@ -232,26 +299,18 @@ class Adapter:
         finally:
             self.pending.pop(call, None)
 
-    def mark(self, db, scope, gap):
-        with db:
-            db.execute(
-                "INSERT OR IGNORE INTO coverage VALUES(?,?,0,0,NULL)",
-                (self.view, scope),
-            )
-            if gap:
-                db.execute(
-                    "UPDATE coverage SET gap=? WHERE view=? AND scope=?",
-                    (gap, self.view, scope),
-                )
-            else:
-                db.execute(
-                    "UPDATE coverage SET gap=NULL,checked_at_ms=? WHERE view=? AND scope=?",
-                    (int(time.time() * 1000), self.view, scope),
-                )
+    def mark(self, scope, gap):
+        self._lease.execute(
+            """INSERT INTO coverage VALUES(%s,%s,0,%s,%s) ON CONFLICT(view,scope)
+               DO UPDATE SET gap=excluded.gap, checked_at_ms=CASE WHEN excluded.gap IS NULL
+                   THEN excluded.checked_at_ms ELSE coverage.checked_at_ms END""",
+            (self.view, scope, 0 if gap else int(time.time() * 1000), gap),
+        )
 
-    def repair(self, db, scope):
-        previous = db.execute(
-            "SELECT position FROM coverage WHERE view=? AND scope=?", (self.view, scope)
+    def repair(self, scope):
+        previous = self._lease.execute(
+            "SELECT position FROM coverage WHERE view=%s AND scope=%s",
+            (self.view, scope),
         ).fetchone()
         after = previous[0] if previous else 0
         page = self.rpc(
@@ -262,60 +321,69 @@ class Adapter:
             self.publish(
                 scope, {k: item[k] for k in ("scope_id", "message_id", "position")}
             )
+            self.check_owner()
             after = item["position"]
-            with db:
-                db.execute(
-                    """INSERT INTO coverage VALUES(?,?,?,0,NULL) ON CONFLICT(view,scope)
-                              DO UPDATE SET position=max(position,excluded.position)""",
-                    (self.view, scope, after),
-                )
+            self._lease.execute(
+                """INSERT INTO coverage VALUES(%s,%s,%s,0,NULL) ON CONFLICT(view,scope)
+                   DO UPDATE SET position=greatest(coverage.position,excluded.position)""",
+                (self.view, scope, after),
+            )
             self.progress.set()
         if page["has_more"]:
             require(page["messages"])
             self.wake.set()
         else:
-            self.mark(db, scope, None)
+            self.mark(scope, None)
 
     def reconcile(self):
-        with sqlite3.connect(self.path) as db:
-            while not self.end.is_set():
-                self.wake.clear()
-                try:
-                    cursor = None
-                    seen = set()
-                    while not self.end.is_set():
-                        args = {"limit": 20}
-                        if cursor:
-                            args["cursor"] = cursor
-                        page = self.rpc("list_scopes", args)
-                        for info in page["scopes"]:
-                            sid = info["scope_id"]
-                            seen.add(sid)
-                            try:
-                                self.repair(db, sid)
-                            except ERRORS:
-                                self.mark(db, sid, "unconfirmed delivery or visibility")
-                        new = page["next_cursor"]
-                        if not new:
-                            break
-                        require(new != cursor)
-                        cursor = new
-                    gone = db.execute(
-                        "SELECT scope FROM coverage WHERE view=? AND scope<>''",
-                        (self.view,),
-                    ).fetchall()
-                    for (scope,) in gone:
-                        if scope not in seen:
-                            self.mark(db, scope, "not visible")
-                    self.mark(db, "", None)
-                except ERRORS:
-                    self.mark(db, "", "discovery unavailable")
-                self.wake.wait(self.interval)
+        while not self.end.is_set():
+            self.wake.clear()
+            try:
+                cursor = None
+                seen = set()
+                while not self.end.is_set():
+                    args = {"limit": 20}
+                    if cursor:
+                        args["cursor"] = cursor
+                    page = self.rpc("list_scopes", args)
+                    for info in page["scopes"]:
+                        sid = info["scope_id"]
+                        seen.add(sid)
+                        try:
+                            self.repair(sid)
+                        except ERRORS:
+                            self.mark(sid, "unconfirmed delivery or visibility")
+                    new = page["next_cursor"]
+                    if not new:
+                        break
+                    require(new != cursor)
+                    cursor = new
+                gone = self._lease.execute(
+                    "SELECT scope FROM coverage WHERE view=%s AND scope<>''",
+                    (self.view,),
+                ).fetchall()
+                for (scope,) in gone:
+                    if scope not in seen:
+                        self.mark(scope, "not visible")
+                self.mark("", None)
+            except ERRORS:
+                self.mark("", "discovery unavailable")
+            self.wake.wait(self.interval)
 
     def run(self):
-        self.send({"type": "ready", "protocol": 1, "handlers": ACTIONS})
-        for task in (self.listen, self.reconcile):
-            threading.Thread(target=task, daemon=True).start()
+        try:
+            self.send({"type": "ready", "protocol": 1, "handlers": ACTIONS})
+            for task in (self.watch_owner, self.listen, self.reconcile):
+                threading.Thread(
+                    target=self.background, args=(task,), daemon=True
+                ).start()
+            self.handle_input()
+        finally:
+            self.end.set()
+            self.wake.set()
+            self.progress.set()
+
+    def handle_input(self):
         for line in sys.stdin:
             f = json.loads(line)
             call = f.get("call_id")
@@ -346,19 +414,14 @@ class Adapter:
                         },
                     }
                 )
-        self.end.set()
-        self.wake.set()
-        self.progress.set()
 
 
 if __name__ == "__main__":
-    first = json.loads(sys.stdin.readline())
-    require(first["type"] == "start" and first["protocol"] == 1)
-    adapter = Adapter(first["config"])
-    # A replacement process uses the same view and coverage database. Only
-    # one may actively renew its connection and publish events at a time.
-    with closing(
-        sqlite3.connect(str(adapter.path) + "." + adapter.view + ".owner", timeout=0)
-    ) as owner:
-        owner.execute("BEGIN IMMEDIATE")
-        adapter.run()
+    try:
+        first = json.loads(sys.stdin.readline())
+        require(first["type"] == "start" and first["protocol"] == 1)
+        adapter = Adapter(first["config"])
+        with adapter.owner():
+            adapter.run()
+    except (Exception, SystemExit):
+        raise SystemExit("Loom Chat worker failed") from None

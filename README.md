@@ -10,7 +10,16 @@ Loom Chat 的目标是独立提供单聊与群聊。一个 Actor 可以给另一
 
 ## 启动独立本机服务
 
-Python 3.10 及以上，无需安装依赖。给受信接入服务和 Chat 配置相同的 `ONE_ISSUER` 和独立随机 `ONE_CHAT_TOKEN`，建议至少 32 个随机字符。执行 `python -B server.py --db data/chat.sqlite --port 7841`。仅监听 127.0.0.1，健康检查走 `GET /health`。用 `python -B -m unittest discover -s tests -v` 验证双向私聊、群权限、委托、并发、在线订阅和历史。
+使用 Python 3.10 及以上，执行 `python -m pip install -r requirements.txt`。给受信接入服务和 Chat 配置相同的 `ONE_ISSUER` 和独立随机 `ONE_CHAT_TOKEN`，建议至少 32 个随机字符。
+
+| 部署变量 | 配置 |
+| --- | --- |
+| `LOOM_DATABASE_URL` | Chat 专用 PostgreSQL 数据库的 URL。同一部署的各 Chat 副本共用一库。可与 RA、OIS 共用 PostgreSQL 实例，使用独立数据库和角色。 |
+| `LOOM_EVENT_BUS` | `redis`。省略时也只用 Redis。 |
+| `LOOM_REDIS_URL` | 与本环境 RA 使用同一个 Redis 实例和逻辑库，支持 `redis://` 和 `rediss://`。 |
+| `LOOM_REDIS_STREAM` | 使用与 RA 一致的 Core 事件流名。不要填跨宿主签名信封流或 OIS 调用链路名。 |
+
+执行 `python -B server.py --port 7841`，仅监听 127.0.0.1。`GET /health` 在发布或监听中断时返回 503，服务仍允许向 PostgreSQL 提交和补读。连接需支持会话级 advisory lock，可用直连或会话池。每个 HTTP 长连接占用一个 PostgreSQL 连接，部署时按并发订阅数量预留连接。
 
 由父进程托管时可加 `--stop-on-stdin-eof` 并将标准输入接到父进程持有的管道。父进程关闭写端后，服务停止接收请求，唤醒订阅和分发线程，等各连接关闭数据库再退出。启动器应等待进程正常退出后再移动或清理数据库。默认启动方式不依赖标准输入。
 
@@ -22,39 +31,38 @@ Python 3.10 及以上，无需安装依赖。给受信接入服务和 Chat 配�
 2. 沿 `GET /api/stream` 订阅 SSE，可选 `scope_id`。收到 `chat.message.available` 后查原消息。断线后从每个聊天最近连续位置补读，零订阅者也可发送。回执丢失时 `POST /api/receipts` 以原地址和 `idempotency_key` 只查已提交的位置。查不到不得推断在途操作一定失败。
 3. 作者可用 `POST /api/delegations/authorize` 指定 `caller`、`scope_id`、`active`、`expected_revision`，首次用 0。以后按修订撤销。用 `POST /api/delegations/get` 按 `ref` 查询。实际调用人代发时附 `X-Loom-Delegation`，内容为本次获准的 `{ref,revision}`，编码同身份头。委托不赋予补读权。
 
-SQLite 事务同时提交消息、位置、幂等结果和 `message.created` 事件。常驻连接按事件位置读取增量。接收者需要断线续投时，可在 SSE 地址加 `subscription`，按[持久订阅约定](docs/spec/events.md#durable)核对本次连接代次、事件 ID 和确认结果。普通 SSE 客户端可以继续只用实时通知与补读。
+给 SSE 地址加 `subscription` 可按[持久订阅约定](docs/spec/events.md#durable)确认通知并跨副本接手。Redis 只传事件 ID，历史和未确认位置均从 PostgreSQL 恢复。
 
-## 在服务进程内使用 Loom Core
+## 从旧部署迁移
 
-同级目录需要有 loom-core。以下命令在 Windows 构建动态库并给一份新数据库启动服务。Linux 产物为 `libloom_chat_core.so`。也可以用 `--core-library` 指定受信安装路径。构建依赖 Rust，对外 HTTP 协议与独立 SQLite 服务相同。
+1. 停止所有旧版 Chat 进程及收件适配器，备份 `chat.sqlite`、`coverage.sqlite` 和相关 WAL 等旁文件。给迁移进程配置 `LOOM_DATABASE_URL`，指向空的 Chat 专用库。迁移不依赖 Redis。
+2. 运行 `python -B migrate.py --chat /path/chat.sqlite --coverage /path/coverage.sqlite`。从未部署过 OIApp 时省略 `--coverage`。脚本在副本上恢复 WAL，单事务导入历史、权限、幂等回执、订阅、视图绑定与补读位置。若目标已有业务数据则拒绝导入。检查输出的各表行数、`ready` 和 `pending`。
+3. 核对后把原文件及旁文件移到运行目录外归档。保持接收身份、视图、管理身份与原来一致，切换所有进程。先验证历史、未确认通知和补读位置，再开放新写入。已发布的历史不会重新广播。新库开始写入后回退需先处理增量。后续用 PostgreSQL 备份覆盖 Chat 专库。
 
-```powershell
-cargo build --locked --release --manifest-path native/Cargo.toml
-$env:LOOM_CHAT_CORE_LIBRARY = (Resolve-Path native/target/release/loom_chat_core.dll).Path
-python -B server.py --db data/chat-core.sqlite --port 7841
-```
+## 联验
 
-启用后，Chat 的各个请求通过进程内的 Rust 库访问同一个 SQLite 库。写入事务调用 `Journal::append`，分发线程按未发布索引每批最多领取 64 条，核对事件，在一个事务中提交 Core 发布状态和可投递位置。分发线程异常时健康检查返回 503。未指定动态库时默认使用纯 Python 的本地 SQLite 路径。新库首次打开会固定存储模式。此前没有 `chat_runtime` 表的旧库应先停止旧进程，再用选定模式启动，原有历史仍可补读。两个模式的进程不能混写同一库。
+配置隔离环境的 `LOOM_TEST_DATABASE_URL`（有建库权限）及 `LOOM_REDIS_URL`，执行 `python -B -m unittest discover -s tests -v`。每个测试创建临时数据库和独立 Stream，退出时清理。另有两项跨仓验收。
 
-运行 `python -B -m unittest discover -s tests -v`，可用 `CHAT_TEST_CORE` 指向构建好的动态库以加跑两进程接力、跨发行方并发、事务中断和分发前退出。若同级 One 和 RA 已有调试版，另可运行 `python -B tests/one_stack.py --core-library $env:LOOM_CHAT_CORE_LIBRARY`。这个用例在隔离环境检查同名异发行方、Chat 确认丢失、两个服务依次重启以及唯一一次私人 RA 回合。模型由测试脚本提供，使用的 Chat、One 和 RA 均为实际服务。
+- 同级目录有 loom-core 并安装 Rust 时，执行 `python -B tests/core-host/check.py`。Rust Core 通过 RedisBus 领取真实 HTTP 发送产生的引用，核对 Journal 并 ACK，再向同一流写入无关引用。
+- 同级 One、RA 有调试版时，执行 `python -B tests/one_stack.py`。RA 与 Chat 共用隔离 Redis 流，验证双发行方、重启、丢失确认及唯一的私人回合。模型使用本地测试替身。
 
 ## 通过 OIC 发布 Chat
 
-在同机加载 [loom-chat OIApp](oiapp/app.yaml)，每个实例和 Service 对应一个接收身份。仅向该身份授权的消费者开放相应成员和事件。`CHAT_READ` 是 OIS 访问此 Service 的专用凭据变量名。`chat.token` 文件只含本机 Chat 服务的 `ONE_CHAT_TOKEN`，应由管理员创建并限制访问。两份凭据分别管理，避免在工具或事件里传递。
+在同机加载 [loom-chat OIApp](oiapp/app.yaml)，每个实例对应一个接收身份。仅向该身份授权的消费者开放相应成员和事件。`CHAT_READ` 是 OIS 访问此实例 的专用凭据变量名。`chat.token` 文件只含本机 Chat 服务的 `ONE_CHAT_TOKEN`，应由管理员创建并限制访问。两份凭据分别管理，避免在工具或事件里传递。
 
 ```yaml
 app_config:
   loom-chat:
-    operator: consumer:chat:CHAT_READ
+    operator: consumer:<instance_ref>:CHAT_READ
     actor: {issuer: chat.local, subject: alice}
     deployment: demo
     view_id: personal
     port: 7841
     token_file: /srv/loom/secrets/chat.token
-    db: /srv/loom/coverage.sqlite
+    database_url_file: /srv/loom/secrets/chat.pg
     reconcile_ms: 5000
 ```
 
-适配器通过独立 HTTP 服务执行全部 11 个 Action。接收身份来自部署配置，接口参数不能修改它。SSE 新消息提示触发补读，连接正常时也会周期核查所有可读 Scope。首次启动从位置 0 补读可见历史。每条消息只发布 `scope_id`、`message_id` 和 `position`。OIS 确认 `message_received` 后才推进该 Scope 的位置，再核对消息授权并向 Chat 确认对应通知。重连后先复查读取权，再沿用原事件号补送。独立状态库的 `coverage` 表记录位置、最后成功核对时间与未补齐的缺口。进程接手须沿用原部署、视图、接收者、管理身份和覆盖库，部署目录内相同视图的 `.owner` 文件防止两个 Worker 同时接手。
+适配器通过独立 HTTP 服务执行全部 11 个 Action。接收身份来自部署配置，接口参数不能修改它。SSE 新消息提示触发补读，连接正常时也会周期核查所有可读 Scope。首次启动从位置 0 补读可见历史。每条消息只发布 `scope_id`、`message_id` 和 `position`。OIS 确认 `message_received` 后才推进该 Scope 的位置，再核对消息授权并向 Chat 确认对应通知。重连后先复查读取权，再沿用原事件号补送。PostgreSQL 的 `coverage` 表记录位置、最后成功核对时间与未补齐的缺口，`operators` 表持久保存管理身份绑定。部署时把连接地址写入仅运行身份可读的绝对路径文件，使用真实实例引用替换示例中的 `<instance_ref>`。Worker 用会话锁独占同一部署、视图与身份组合，锁连接断开即停止，接替者沿用原状态。DevOps 托管版额外读取 `redis_url_file` 和 `redis_stream`，详见[官方部署说明](https://github.com/wyw-ai/loom-devops-use/blob/main/docs/official-services.md)。
 
-本仓库 [OIApp 测试](tests/test_oiapp.py)覆盖十一项操作、未经授权的访问和发布回执丢失后重启。与规则引擎、Code Mode 及 One 的[端到端联验](https://github.com/wyw-ai/loom-oi/blob/main/apps/rule-engine/README.md)在临时目录运行，不需要外部模型。双进程验收只覆盖同机、同一权威数据库的接手。独立部署的事件复制、网络分区后的写入权裁决和 Redis 网关仍需单独验证。
+[OIApp 测试](tests/test_oiapp.py)覆盖十一项操作、权限、独占接管和丢失回执后的重启。与规则引擎、Code Mode 及 One 的[端到端联验](https://github.com/wyw-ai/loom-oi/blob/main/apps/rule-engine/README.md)使用隔离库，无需外部模型。

@@ -8,20 +8,25 @@ import json
 import os
 from pathlib import Path
 import secrets
-import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+import threading
+from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import patch
 
+import psycopg
+import redis
+
+from pg_fixture import new_database
+from chat import Chat, initialize, open_db
+from event_bus import event_bus, publish_pending
 from server import authorities
 
 ROOT = Path(__file__).resolve().parents[1]
 ALICE = dict(issuer="one.local", subject="same")
 BOB = dict(issuer="other.local", subject="same")
-CORE = os.getenv("CHAT_TEST_CORE")
 
 
 def header(obj):
@@ -29,23 +34,33 @@ def header(obj):
 
 
 class Gateways(unittest.TestCase):
-    library = None
-
     def setUp(self):
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.path = Path(folder.name) / "chat.sqlite"
+        self.path = new_database(self)
+        self.stream = os.environ["LOOM_REDIS_STREAM"]
+        self.bus = redis.Redis.from_url(os.environ["LOOM_REDIS_URL"], decode_responses=True)
+        self.addCleanup(self.bus.close)
         self.creds = {a["issuer"]: secrets.token_hex(32) for a in (ALICE, BOB)}
 
     def start(self):
-        options = ["--core-library", self.library] if self.library else []
         env = {
             k: v
             for k, v in os.environ.items()
             if k.upper()
-            in {"PATH", "SYSTEMROOT", "HOME", "TEMP", "TMP", "WINDIR", "LANG"}
+            in {
+                "PATH",
+                "SYSTEMROOT",
+                "HOME",
+                "TEMP",
+                "TMP",
+                "WINDIR",
+                "LANG",
+                "PYTHONPATH",
+                "LOOM_REDIS_URL",
+                "LOOM_REDIS_STREAM",
+            }
         }
         env.update(
+            LOOM_DATABASE_URL=self.path,
             ONE_ISSUER=ALICE["issuer"],
             ONE_CHAT_TOKEN=self.creds[ALICE["issuer"]],
             LOOM_CHAT_ISSUERS_JSON=json.dumps({BOB["issuer"]: "OTHER_ADAPTER"}),
@@ -58,12 +73,9 @@ class Gateways(unittest.TestCase):
                 "-X",
                 "utf8",
                 "server.py",
-                "--db",
-                str(self.path),
                 "--port",
                 "0",
                 "--stop-on-stdin-eof",
-                *options,
             ],
             cwd=ROOT,
             env=env,
@@ -87,8 +99,6 @@ class Gateways(unittest.TestCase):
         self.fail("gateway did not become ready")
 
     def halt(self, proc):
-        # Waiting for a killed process does not guarantee its SQLite file
-        # handles have finished closing on Windows. Let the gateway drain.
         if proc.stdin.closed:
             return
         proc.stdin.close()
@@ -170,9 +180,7 @@ class Gateways(unittest.TestCase):
         proof = dict(ref=grant["ref"], revision=grant["revision"])
         post = dict(scope_id=scope, content="delegated", idempotency_key="proof")
         result = self.request(b, caller, "action/send_message", post, proof=proof)
-        msg = self.request(
-            b, BOB, "action/get_message", dict(message_id=result["message_id"])
-        )
+        msg = self.request(b, BOB, "action/get_message", dict(message_id=result["message_id"]))
         self.assertEqual(msg["author"], ALICE)
         self.assertNotIn("caller", msg)
         self.request(
@@ -190,20 +198,22 @@ class Gateways(unittest.TestCase):
         self.halt(proc)
         self.assertNotIn(b"data: ", stream.read())
         self.assertTrue(stream.isclosed())
-        self.path.rename(self.path.with_name("closed.sqlite"))
+        with psycopg.connect(self.path) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='loom-chat'"
+                ).fetchone()[0],
+                0,
+            )
 
     def test_claim_replay_revocation_and_live_fanout(self):
         proc, a = self.start()
         _, b = self.start()
-        scope = self.request(
-            a, ALICE, "action/create_group", dict(title="lab", members=[BOB])
-        )["scope_id"]
+        scope = self.request(a, ALICE, "action/create_group", dict(title="lab", members=[BOB]))["scope_id"]
         path = "stream?subscription=main&scope_id=" + scope
         old = self.request(a, BOB, path)
         other = self.request(b, BOB, "stream")
-        ref = self.request(
-            a, ALICE, "action/send_message", dict(scope_id=scope, content="one")
-        )
+        ref = self.request(a, ALICE, "action/send_message", dict(scope_id=scope, content="one"))
         eid, msg = self.receive(old)
         self.assertEqual(msg, ref)
         self.assertEqual(self.receive(other), (None, ref))
@@ -223,9 +233,7 @@ class Gateways(unittest.TestCase):
         for _ in range(2):
             self.assertTrue(self.request(b, BOB, "stream/ack", claim)["acknowledged"])
         replacement.close()
-        after = self.request(
-            b, ALICE, "action/send_message", dict(scope_id=scope, content="two")
-        )
+        after = self.request(b, ALICE, "action/send_message", dict(scope_id=scope, content="two"))
         _, c = self.start()
         newest = self.request(c, BOB, path)
         current, msg = self.receive(newest)
@@ -261,19 +269,10 @@ class Gateways(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     authorities(None, None, invalid)
 
-
-@unittest.skipUnless(
-    CORE, "set CHAT_TEST_CORE to the local loom-chat-core library path"
-)
-class Embedded(Gateways):
-    library = CORE
-
     def test_last_hint_repeats_without_a_new_message(self):
         _, port = self.start()
         stream = self.request(port, BOB, "stream?subscription=live", timeout=22)
-        ref = self.request(
-            port, ALICE, "action/send_message", dict(to=BOB, content="one")
-        )
+        ref = self.request(port, ALICE, "action/send_message", dict(to=BOB, content="one"))
         eid, received = self.receive(stream)
         self.assertEqual(received, ref)
         self.assertEqual(self.receive(stream), (eid, ref))
@@ -285,64 +284,32 @@ class Embedded(Gateways):
         self.assertTrue(self.request(port, BOB, "stream/ack", ack)["acknowledged"])
 
     def test_recovery_uses_pending_batch_not_the_archive(self):
-        from chat import Chat, initialize
-        from core_db import Store
-
-        store = Store(self.library)
-        for size in (1, 256):
-            path = self.path.with_name(f"log-{size}.sqlite")
-            initialize(path, store)
-            db = store.open(path)
-            try:
-                chat = Chat(db, ALICE)
-                for index in range(size):
-                    chat.call("send_message", dict(to=BOB, content=index))
-                while store.call("dispatch"):
-                    pass
-                chat.call("send_message", dict(to=BOB, content="pending"))
-            finally:
-                db.close()
-            initialize(path, store)
-            db = store.open(path)
-            try:
-                self.assertEqual(store.call("dispatch"), 1)
-                self.assertEqual(store.call("dispatch"), 0)
-                self.assertEqual(
-                    db.execute("SELECT ready FROM chat_runtime").fetchone()[0], size + 1
-                )
-            finally:
-                db.close()
+        initialize(self.path)
+        with open_db(self.path) as db:
+            chat = Chat(db, ALICE)
+            for index in range(128):
+                chat.call("send_message", dict(to=BOB, content=index))
+            self.assertEqual(publish_pending(db, self.bus, self.stream), 64)
+            self.assertEqual(publish_pending(db, self.bus, self.stream), 64)
+            chat.call("send_message", dict(to=BOB, content="pending"))
+        initialize(self.path)
+        with open_db(self.path) as db:
+            self.assertEqual(publish_pending(db, self.bus, self.stream), 1)
+            self.assertEqual(publish_pending(db, self.bus, self.stream), 0)
+            self.assertEqual(db.execute("SELECT ready FROM chat_runtime").fetchone()["ready"], 129)
+        self.assertEqual(self.bus.xlen(self.stream), 129)
 
     def test_message_and_core_rollback_together(self):
-        from chat import Chat, initialize
-        from core_db import Store
-
-        store = Store(self.library)
-        initialize(self.path, store)
-        db = store.open(self.path)
-        try:
+        initialize(self.path)
+        with open_db(self.path) as db:
             chat = Chat(db, ALICE)
-            original = db.append_event
-
-            def interrupted(event):
-                original(event)
-                raise RuntimeError("interrupt after Journal append")
-
-            with (
-                patch.object(db, "append_event", interrupted),
-                self.assertRaises(RuntimeError),
-            ):
-                chat.call(
-                    "send_message",
-                    dict(to=BOB, content="never", idempotency_key="same"),
-                )
+            db.execute("ALTER TABLE core_events ADD CHECK(ns<>'chat')")
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                chat.call("send_message", dict(to=BOB, content="never", idempotency_key="same"))
             for table in ("messages", "core_events", "sends", "events", "scopes"):
-                self.assertEqual(
-                    db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0], 0
-                )
-            self.assertEqual(store.call("dispatch"), 0)
-        finally:
-            db.close()
+                self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM " + table).fetchone()["n"], 0)
+            self.assertEqual(db.execute("SELECT ready FROM chat_runtime").fetchone()["ready"], 0)
+            self.assertEqual(publish_pending(db, self.bus, self.stream), 0)
 
     def test_crash_after_commit_before_dispatch(self):
         proc, port = self.start()
@@ -356,31 +323,23 @@ class Embedded(Gateways):
                 "-c",
                 """
 import json, os, sys
-from chat import Chat
-from core_db import Store
-db=Store(sys.argv[1]).open(sys.argv[2])
-c=Chat(db,json.loads(sys.argv[3]))
-c.call("send_message", dict(to=json.loads(sys.argv[4]),content="recover",idempotency_key="same"))
+from chat import Chat, open_db
+db=open_db(os.environ["LOOM_DATABASE_URL"])
+c=Chat(db,json.loads(sys.argv[1]))
+c.call("send_message", dict(to=json.loads(sys.argv[2]),content="recover",idempotency_key="same"))
 os._exit(0)
 """,
-                self.library,
-                str(self.path),
                 json.dumps(ALICE),
                 json.dumps(BOB),
             ],
             cwd=ROOT,
+            env=dict(os.environ, LOOM_DATABASE_URL=self.path),
             check=True,
             timeout=10,
         )
-        db = sqlite3.connect(self.path)
+        db = psycopg.connect(self.path)
         try:
-            event = db.execute(
-                "SELECT id FROM core_events WHERE published=0"
-            ).fetchone()[0]
-            plan = db.execute(
-                "EXPLAIN QUERY PLAN SELECT id FROM core_events WHERE ns='chat' AND published=0 ORDER BY seq LIMIT 64"
-            ).fetchall()
-            self.assertIn("core_unpublished", str(plan))
+            event = db.execute("SELECT id FROM core_events WHERE published=0").fetchone()[0]
         finally:
             db.close()
         proc, port = self.start()
@@ -394,15 +353,93 @@ os._exit(0)
             dict(to=BOB, content="recover", idempotency_key="same"),
         )
         self.assertEqual(ref, retry)
+        for _ in range(60):
+            if self.bus.xlen(self.stream):
+                break
+            time.sleep(0.05)
+        self.assertEqual([fields for _, fields in self.bus.xrange(self.stream)], [{"event_id": eid}])
         self.halt(proc)
-        db = sqlite3.connect(self.path)
+        db = psycopg.connect(self.path)
         try:
             for table in ("core_events", "messages", "events", "sends"):
-                self.assertEqual(
-                    db.execute("SELECT count(*) FROM " + table).fetchone()[0], 1
-                )
-            self.assertEqual(
-                db.execute("SELECT published FROM core_events").fetchone()[0], 1
-            )
+                self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT published FROM core_events").fetchone()[0], 1)
         finally:
             db.close()
+
+    def wait_until(self, check):
+        deadline = time.monotonic() + 10
+        while not check():
+            if time.monotonic() >= deadline:
+                self.fail("expected event progress")
+            time.sleep(0.1)
+
+    def test_unwritable_stream_then_recovery_without_new_send(self):
+        _, port = self.start()
+        # A real wrong-type Redis response makes both XREAD and XADD fail.
+        self.bus.set(self.stream, "unavailable")
+        msg = self.request(port, ALICE, "action/send_message", dict(to=BOB, content="stored"))
+        self.assertEqual(
+            self.request(port, BOB, "action/get_message", {"message_id": msg["message_id"]})["content"],
+            "stored",
+        )
+
+        def health():
+            conn = HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                conn.request("GET", "/health")
+                with conn.getresponse() as reply:
+                    return reply.status
+            finally:
+                conn.close()
+
+        self.wait_until(lambda: health() == 503)
+        with psycopg.connect(self.path, autocommit=True) as db:
+            eid, pending = db.execute("SELECT id,published FROM core_events").fetchone()
+            self.assertEqual(pending, 0)
+            self.bus.delete(self.stream)
+            self.wait_until(lambda: health() == 200 and self.bus.xlen(self.stream) == 1)
+            self.assertEqual(self.bus.xrange(self.stream)[0][1], {"event_id": eid})
+            self.assertEqual(db.execute("SELECT published FROM core_events").fetchone(), (1,))
+
+    def test_publisher_takeover_and_external_references(self):
+        leader, port = self.start()
+        _, other = self.start()
+        stream = self.request(other, BOB, "stream?subscription=receiver")
+        self.bus.xadd(self.stream, {"event_id": "foreign"})
+        self.bus.xadd(self.stream, {"event_id": b"\xff"})
+        sent = self.request(port, ALICE, "action/send_message", dict(to=BOB, content="first"))
+        eid, ref = self.receive(stream)
+        self.assertEqual(sent, ref)
+        self.request(
+            other,
+            BOB,
+            "stream/ack",
+            dict(subscription="receiver", event_id=eid, generation=stream.getheader("X-Loom-Generation")),
+        )
+        self.wait_until(lambda: self.bus.xlen(self.stream) >= 3)
+        self.halt(leader)
+        self.bus.xadd(self.stream, {"event_id": eid})
+        sent = self.request(other, ALICE, "action/send_message", dict(to=BOB, content="second"))
+        second_id, ref = self.receive(stream)
+        self.assertEqual(sent, ref)
+        self.assertNotEqual(second_id, eid)
+        self.wait_until(lambda: self.bus.xlen(self.stream) >= 5)
+        self.assertEqual(self.bus.xrevrange(self.stream, count=1)[0][1], {"event_id": second_id})
+
+    def test_redis_wakes_peer_without_http_or_history_polling(self):
+        _, origin = self.start()
+        # No HTTP listener or SSE polling loop exists on this replica. Its only
+        # source of wakeups is the Redis listener after a local journal lookup.
+        peer = SimpleNamespace(database=self.path, available=threading.Condition())
+        with event_bus(peer, os.environ["LOOM_REDIS_URL"], self.stream) as relay:
+            self.wait_until(relay.healthy)
+            with peer.available:
+                self.bus.xadd(self.stream, {"event_id": "not-from-this-deployment"})
+                self.assertFalse(peer.available.wait(timeout=0.5))
+                sent = self.request(origin, ALICE, "action/send_message", dict(to=BOB, content="new"))
+                self.assertTrue(peer.available.wait(timeout=5))
+            with open_db(self.path) as db:
+                self.assertEqual(
+                    Chat(db, BOB).call("get_message", {"message_id": sent["message_id"]})["content"], "new"
+                )

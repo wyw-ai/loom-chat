@@ -1,20 +1,23 @@
 """Test the packaged OI worker with the local HTTP Chat Service."""
 
 import json
+import os
 import queue
 import secrets
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
-from chat import ACTIONS, initialize
-from server import Handler, ThreadingHTTPServer
+import psycopg
+
+from chat import ACTIONS
+from oiapp import worker
+from pg_fixture import new_database
 
 HERE = Path(__file__).resolve().parents[1]
 A = {"issuer": "trial", "subject": "Alice"}
@@ -22,34 +25,94 @@ B = {"issuer": "trial", "subject": "Hansion"}
 C = {"issuer": "trial", "subject": "Jev"}
 
 
+def binding(token, port):
+    return {
+        "operator": "consumer:chat:T",
+        "actor": A,
+        "port": port,
+        "view_id": "personal",
+        "deployment": "test",
+        "token_file": str(token),
+        "reconcile_ms": 300,
+    }
+
+
+class Ownership(unittest.TestCase):
+    def test_gap_preserves_large_position_and_last_success(self):
+        database = new_database(self)
+        with patch.dict(os.environ, LOOM_DATABASE_URL=database):
+            adapter = worker.Adapter(binding(HERE / "token", 7841))
+        with adapter.owner(), psycopg.connect(database, autocommit=True) as db:
+            adapter.mark("dm", None)
+            position = 2**32 + 3
+            checked = db.execute(
+                "UPDATE coverage SET position=%s WHERE view=%s AND scope='dm' RETURNING checked_at_ms",
+                (position, adapter.view),
+            ).fetchone()[0]
+            self.assertGreater(checked, 2**31)
+            adapter.mark("dm", "not visible")
+            current = db.execute(
+                "SELECT position,checked_at_ms,gap FROM coverage WHERE view=%s AND scope='dm'",
+                (adapter.view,),
+            ).fetchone()
+            self.assertEqual(current, (position, checked, "not visible"))
+
+    def test_view_lock_and_operator_survive_worker_replacement(self):
+        database = new_database(self)
+        config = binding(HERE / "token", 7841)
+        with patch.dict(os.environ, LOOM_DATABASE_URL=database):
+            original = worker.Adapter(config)
+            self.assertEqual(original.database, database)
+            with original.owner():
+                with self.assertRaises(ValueError), worker.Adapter(config).owner():
+                    self.fail("second worker took the same view")
+                other = worker.Adapter(dict(config, view_id="another"))
+                with other.owner():
+                    other.check_owner()
+                    original.check_owner()
+            changed = worker.Adapter(dict(config, operator="consumer:chat:other"))
+            with self.assertRaises(ValueError), changed.owner():
+                self.fail("new operator took over a bound view")
+            replacement = worker.Adapter(config)
+            with replacement.owner():
+                replacement.check_owner()
+
+    def test_invalid_file_cannot_fall_back_to_environment(self):
+        config = binding(HERE / "token", 7841)
+        with patch.dict(os.environ, LOOM_DATABASE_URL="postgresql://test/valid"):
+            for change in ({"database_url_file": "relative"}, {"db": "state"}):
+                with self.assertRaises(ValueError):
+                    worker.Adapter(dict(config, **change))
+
+
 class Adapter(unittest.TestCase):
     def setUp(self):
+        self.db = new_database(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        server.issuer = A["issuer"]
         key = secrets.token_hex(32)
         token = root / "token"
         token.write_text(key, encoding="ascii")
-        server.bearer = ("Bearer " + key).encode()
-        server.database = root / "chat.sqlite"
-        self.chat_db = server.database
-        initialize(server.database)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.db = root / "coverage.sqlite"
-        self.config = {
-            "operator": "consumer:chat:T",
-            "actor": A,
-            "port": server.server_port,
-            "db": str(self.db),
-            "view_id": "personal",
-            "deployment": "test",
-            "token_file": str(token),
-            "reconcile_ms": 300,
-        }
+        database = root / "database_url"
+        database.write_text(self.db + "\n", encoding="utf-8")
+        server = subprocess.Popen(
+            [sys.executable, "-B", "server.py", "--port", "0", "--stop-on-stdin-eof"],
+            cwd=HERE,
+            env=dict(
+                os.environ,
+                ONE_ISSUER=A["issuer"],
+                ONE_CHAT_TOKEN=key,
+                LOOM_CHAT_ISSUERS_JSON="",
+                LOOM_DATABASE_URL=self.db,
+            ),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            encoding="utf8",
+        )
+        self.addCleanup(self.close, server)
+        port = int(server.stdout.readline().strip().rsplit(":", 1)[-1])
+        self.config = dict(binding(token, port), database_url_file=str(database))
         self.replies = queue.Queue()
         self.events = []
         self.counter = 0
@@ -75,11 +138,18 @@ class Adapter(unittest.TestCase):
         ready = self.replies.get(timeout=4)
         self.assertEqual(set(ready["handlers"]), set(ACTIONS))
 
-    def close(self, worker):
-        if worker.poll() is None:
-            worker.stdin.close()
-            worker.wait(timeout=5)
-            worker.stdout.close()
+    def close(self, proc):
+        if proc.stdin.closed:
+            return
+        proc.stdin.close()
+        try:
+            self.assertEqual(proc.wait(timeout=10), 0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise
+        finally:
+            proc.stdout.close()
 
     def send(self, packet):
         self.worker.stdin.write(json.dumps(packet) + "\n")
@@ -98,7 +168,7 @@ class Adapter(unittest.TestCase):
             }
         )
 
-    def call(self, method, expect_error=False, identity=None, **args):
+    def call(self, method, expect_error=False, identity=None, hold=False, **args):
         self.counter += 1
         call = str(self.counter)
         self.send(
@@ -117,7 +187,10 @@ class Adapter(unittest.TestCase):
                     resp["type"], "error" if expect_error else "result", resp
                 )
                 return resp.get("result")
-            self.acknowledge(resp)
+            if hold:
+                self.events.append(resp)
+            else:
+                self.acknowledge(resp)
 
     def test_all_actions_and_private_view(self):
         self.call("list_scopes", identity="other", expect_error=True)
@@ -154,10 +227,16 @@ class Adapter(unittest.TestCase):
         self.assertEqual(self.events[0]["payload"], first)
 
     def test_lost_publication_replays_same_event_before_progress(self):
+        self.check_replay(disconnect=False)
+
+    def test_lease_loss_stops_worker_with_stdin_and_receipt_pending(self):
+        self.check_replay(disconnect=True)
+
+    def check_replay(self, disconnect):
         def subscription(predicate):
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline:
-                with closing(sqlite3.connect(self.chat_db)) as db:
+                with psycopg.connect(self.db) as db:
                     current = db.execute(
                         "SELECT cursor,inflight,last_ack FROM subscriptions"
                     ).fetchone()
@@ -168,14 +247,34 @@ class Adapter(unittest.TestCase):
 
         subscription(lambda row: row == (0, None, None))
         one = self.call(
-            "send_message", to=B, content="not forwarded", idempotency_key="original"
+            "send_message",
+            hold=True,
+            to=B,
+            content="not forwarded",
+            idempotency_key="original",
         )
-        event = self.replies.get(timeout=3)
+        event = self.events[0] if self.events else self.replies.get(timeout=3)
         self.assertEqual(event["payload"], one)
         _, inflight, _ = subscription(
             lambda row: row[0] == 0 and row[1] and row[2] is None
         )
-        self.close(self.worker)
+        if disconnect:
+            with psycopg.connect(self.db) as db:
+                sessions = db.execute(
+                    """SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+                       AND application_name='loom-chat-oiapp'"""
+                ).fetchall()
+                self.assertEqual(len(sessions), 1)
+                self.assertTrue(
+                    db.execute(
+                        "SELECT pg_terminate_backend(%s)", sessions[0]
+                    ).fetchone()[0]
+                )
+            self.assertNotEqual(self.worker.wait(timeout=4), 0)
+            self.worker.stdin.close()
+            self.worker.stdout.close()
+        else:
+            self.close(self.worker)
         self.start()
         replay = self.replies.get(timeout=3)
         self.assertEqual(event["event_id"], replay["event_id"])
@@ -183,9 +282,9 @@ class Adapter(unittest.TestCase):
         subscription(lambda row: row == (1, None, inflight))
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            with closing(sqlite3.connect(self.db)) as db:
+            with psycopg.connect(self.db) as db:
                 position = db.execute(
-                    "SELECT position FROM coverage WHERE scope=?", (one["scope_id"],)
+                    "SELECT position FROM coverage WHERE scope=%s", (one["scope_id"],)
                 ).fetchone()
             if position == (1,):
                 return
