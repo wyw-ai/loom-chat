@@ -108,6 +108,12 @@ def locator(msg):
     return {k: msg[k] for k in ("message_id", "scope_id", "position")}
 
 
+def audience_revision(scope, members):
+    # Use the complete membership snapshot before redaction for each reader.
+    # Rejoining retains the same ActorRef but advances the membership revision.
+    return sha256(dump([scope, sorted(members)]).encode()).hexdigest()
+
+
 def ready(chat):
     return chat.one("SELECT ready FROM chat_runtime WHERE singleton=1")["ready"]
 
@@ -320,13 +326,17 @@ class Chat:
                                  last_message=json.loads(r["last_message"]) if r["last_message"] else None)
                  for r in rows}
         if rooms:
+            audiences = {sid: [] for sid in rooms}
             for row in self.db.execute("""SELECT * FROM members WHERE active=1 AND scope=ANY(%s)
                     ORDER BY scope,actor""", (list(rooms),)):
                 item = rooms[row["scope"]]
+                audiences[row["scope"]].append((row["actor"], row["revision"]))
                 if row["actor"] == self.caller or "manage" in item["permissions"]:
                     item["members"].append(self.describe(row))
                 else:
                     item["members"].append({"actor": json.loads(row["actor"])})
+            for sid, members in audiences.items():
+                rooms[sid]["audience_revision"] = audience_revision(sid, members)
         return list(rooms.values())
 
     def info(self, scope):
@@ -505,7 +515,7 @@ class Chat:
         return found
 
     def send_message(self, args):
-        fields(args, "content", "to scope_id reply_to mentions idempotency_key")
+        fields(args, "content", "to scope_id reply_to continuation_of mentions idempotency_key expected_audience_revision")
         author, scope, destination = self.address(args, True)
         if "idempotency_key" in args:
             self.db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 2))",
@@ -513,12 +523,29 @@ class Chat:
         self.lock_scope(scope)
         # Revalidate the grant and membership after any concurrent change committed.
         self.address(args, False)
-        fingerprint = sha256(dump([author, self.delegated, scope, args["content"],
-                                    args.get("reply_to"), args.get("mentions")]).encode()).hexdigest()
+        intent = [author, self.delegated, scope, args["content"], args.get("reply_to"), args.get("mentions")]
+        if "continuation_of" in args:
+            # This association never supplies the destination or grants read access.
+            # A delegate with a send-only grant must independently be able to read.
+            anchor = text(args["continuation_of"])
+            self.verify(scope, "read")
+            check(self.one("SELECT 1 FROM messages WHERE scope=%s AND id=%s", scope, anchor),
+                  404, "not found")
+            intent.append(anchor)
+        if "expected_audience_revision" in args:
+            self.verify(scope, "read")
+            intent.append({"expected_audience_revision": text(args["expected_audience_revision"])})
+        fingerprint = sha256(dump(intent).encode()).hexdigest()
         if "idempotency_key" in args:
             existing = self.receipt(destination, args["idempotency_key"], fingerprint)
             if existing:
                 return existing
+        if "expected_audience_revision" in args:
+            # Only a new write must still have the original audience. Membership
+            # mutations take the same scope lock, held until this send commits.
+            rows = self.db.execute("SELECT actor,revision FROM members WHERE scope=%s AND active=1", (scope,))
+            current = audience_revision(scope, ((row["actor"], row["revision"]) for row in rows))
+            check(current == args["expected_audience_revision"], 409, "stale audience")
         if "mentions" in args:
             names = actors(args["mentions"])
             check(destination.startswith("group:") and names and all(self.member(scope, name) for name in names))
@@ -533,6 +560,8 @@ class Chat:
             message["mentions"] = args["mentions"]
         if "reply_to" in args:
             message["reply_to_message_id"] = args["reply_to"]
+        if "continuation_of" in args:
+            message["continuation_of"] = args["continuation_of"]
         mid = message["message_id"]
         self.db.execute("INSERT INTO messages VALUES(%s,%s,%s,%s,%s,%s,%s)",
                         (mid, scope, pos, author, self.caller, dump(self.delegated), dump(message)))

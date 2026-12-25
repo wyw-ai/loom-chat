@@ -66,6 +66,7 @@
         "content": true,
         "created_at": { "$ref": "#/$defs/UtcTimestamp" },
         "reply_to_message_id": { "$ref": "#/$defs/Id" },
+        "continuation_of": { "$ref": "#/$defs/Id" },
         "mentions": {
           "type": "array",
           "minItems": 1,

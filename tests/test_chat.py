@@ -154,6 +154,109 @@ class TestChat(unittest.TestCase):
         self.call(B,"leave_group",{"scope_id":sid})
         self.assertEqual(self.call(A,"get_message",{"message_id":question["message_id"]})["mentions"],[B])
 
+    def test_audience_revision_is_scope_bound_but_not_viewer_or_position_bound(self):
+        group = self.call(A, "create_group", {"title":"产品", "members":[B,C]})
+        addr = {"scope_id": group["scope_id"]}
+        other = self.call(A, "create_group", {"title":"技术", "members":[C,B]})
+        rev = group["audience_revision"]
+        self.assertNotEqual(rev, other["audience_revision"])
+        args = {**addr, "content":"确认", "expected_audience_revision":rev}
+        self.call(B, "send_message", args)
+        for who in (A,B,C):
+            self.assertEqual(self.call(who, "get_scope", addr)["audience_revision"], rev)
+        members = self.call(B, "get_scope", addr)["members"]
+        self.assertEqual(next(m for m in members if m["actor"] == C), {"actor":C})
+        self.call(A, "set_member_permissions", {**addr, "actor":C, "permissions":["read"],
+                                               "expected_revision":1})
+        current = self.call(B, "get_scope", addr)["audience_revision"]
+        self.assertNotEqual(current, rev)
+        self.assertEqual(self.call(C, "get_scope", addr)["audience_revision"], current)
+        with self.assertRaisesRegex(Error, "stale audience"):
+            self.call(B, "send_message", args)
+        dm = self.call(A, "open_dm", {"peer":B})
+        direct = self.call(B, "get_scope", dm)["audience_revision"]
+        self.call(A, "send_message", {"to":B, "content":"收到", "expected_audience_revision":direct})
+
+    def test_audience_rechecked_after_lock_rejoin_and_idempotent_retry(self):
+        group = self.call(A, "create_group", {"title":"发布", "members":[B,C]})
+        addr = {"scope_id": group["scope_id"]}
+        original = {**addr, "content":"排期", "idempotency_key":"schedule",
+                    "expected_audience_revision":group["audience_revision"]}
+        sent = self.call(B, "send_message", original)
+        pending = {**original, "continuation_of":sent["message_id"], "idempotency_key":"update"}
+        with open_db(self.path) as db:
+            client = Chat(db, B)
+            lock = client.lock_scope
+
+            def rejoin_before_lock(scope):
+                self.call(C, "leave_group", addr)
+                self.call(A, "invite_member", {**addr, "actor":C})
+                lock(scope)
+
+            with patch.object(client, "lock_scope", rejoin_before_lock), self.assertRaises(Error) as err:
+                client.call("send_message", pending)
+            self.assertEqual((err.exception.status, str(err.exception)), (409, "stale audience"))
+        latest = self.call(B, "get_scope", addr)["audience_revision"]
+        self.assertNotEqual(latest, group["audience_revision"])
+        self.assertEqual(self.call(B, "send_message", original), sent)
+        for change in [{**original, "expected_audience_revision":latest},
+                       {k:v for k,v in original.items() if k != "expected_audience_revision"}]:
+            with self.assertRaisesRegex(Error, "idempotency conflict"):
+                self.call(B, "send_message", change)
+        history = self.call(C, "read_history", addr)["messages"]
+        self.assertEqual(len(history), 1)
+        self.assertNotIn("expected_audience_revision", history[0])
+        with open_db(self.path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"], 1)
+        self.assertEqual(self.call(B, "send_message", {**pending, "expected_audience_revision":latest})["position"], 2)
+        self.call(B, "leave_group", addr)
+        with self.assertRaises(Error) as err:
+            self.call(B, "send_message", original)
+        self.assertEqual(err.exception.status, 404)
+
+    def test_continuation_is_visible_independent_of_quote_and_bound_to_send_key(self):
+        addr = {"scope_id": self.call(A, "create_group", {"title": "测试", "members": [B,C]})["scope_id"]}
+        one, two = [self.call(A, "send_message", {**addr, "content": msg})["message_id"]
+                    for msg in ("复测登录", "复测支付")]
+        args = {**addr, "content": "已通过", "continuation_of": two, "idempotency_key": "same"}
+        receipt = self.call(B, "send_message", args)
+        self.assertEqual(self.call(B, "send_message", args), receipt)
+        for changed in [{**args, "continuation_of": one},
+                        {k:v for k,v in args.items() if k != "continuation_of"}]:
+            with self.assertRaises(Error) as err:
+                self.call(B, "send_message", changed)
+            self.assertEqual(err.exception.status, 409)
+        both = self.call(B, "send_message", dict(reply_to=receipt["message_id"],
+                                                 content="补充", continuation_of=two))
+        history = self.call(C, "read_history", {**addr, "after":2})["messages"]
+        self.assertEqual([m["position"] for m in history], [3,4])
+        self.assertEqual([m["continuation_of"] for m in history], [two,two])
+        self.assertNotIn("reply_to_message_id", history[0])
+        self.assertEqual(history[1]["reply_to_message_id"], receipt["message_id"])
+        self.assertEqual(self.call(C, "get_message", {"message_id":both["message_id"]}), history[1])
+        self.call(A, "remove_member", {**addr, "actor": C})
+        with self.assertRaises(Error):
+            self.call(C, "get_message", {"message_id":both["message_id"]})
+
+    def test_continuation_cannot_address_cross_scopes_or_grant_read(self):
+        addr = {"scope_id": self.call(A, "create_group", {"title":"甲", "members":[B]})["scope_id"]}
+        other = self.call(A, "create_group", {"title":"乙", "members":[B]})["scope_id"]
+        root = self.call(A, "send_message", {**addr, "content":"check"})["message_id"]
+        wrong = self.call(A, "send_message", {"scope_id":other, "content":"check"})["message_id"]
+        args = {"content":"ok", "continuation_of":root}
+        for bad in [args, {**args, "scope_id":other}, {**args, "reply_to":wrong}, {**args, "to":A},
+                    *[{**args, **addr, "continuation_of":v} for v in ("missing", "", None, {})]]:
+            with self.subTest(bad=bad), self.assertRaises(Error):
+                self.call(B, "send_message", bad)
+        self.assertEqual(len(self.call(B, "list_scopes", {})["scopes"]), 2)
+        auth = self.call(A, "authorize", {**addr, "caller":C, "expected_revision":0, "active":True})
+        with self.assertRaises(Error) as err:
+            self.call(C, "send_message", {**addr, **args}, delegated={k:auth[k] for k in ("ref","revision")})
+        self.assertEqual(err.exception.status, 404)
+        raw = self.call(B, "send_message", {**addr, "content":args})
+        self.assertEqual(raw["position"], 2)
+        self.assertNotIn("continuation_of", self.call(A, "get_message", {"message_id":raw["message_id"]}))
+
     def test_delegation(self):
         sid = self.call(A, "open_dm", {"peer":B})["scope_id"]
         req = {"scope_id":sid, "content":"交付", "idempotency_key":"same-key"}

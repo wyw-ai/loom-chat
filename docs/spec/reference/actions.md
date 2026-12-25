@@ -10,10 +10,10 @@
 | Action | 用途和可核验结果 |
 | --- | --- |
 | `list_scopes(query?, cursor?, limit?)` | 分页列出当前可见的单聊与群，可按名称或参与者检索。返回 Scope 摘要和下一页游标。 |
-| `get_scope(scope_id)` | 取得类型、名称、可见成员、自己的有效权限，以及获准查看的成员权限与修订。 |
+| `get_scope(scope_id)` | 取得类型、名称、可见成员、受众版本 `audience_revision`、自己的有效权限，以及获准查看的成员权限与修订。 |
 | `open_dm(peer)` | 双方按完整身份的无序对取得或创建唯一私聊，返回 `scope_id`。不产生消息。 |
-| `send_message(content, to?, scope_id?, reply_to?, mentions?, idempotency_key?)` | 发给对方、发到指定聊天或引用原消息。群内可[提及成员](../events.md#mentions)。提交后返回 `scope_id`、`message_id`、`position`。 |
-| `get_message(message_id)` | 读取[消息原文](../events.md#resolve-message)，包括作者、所属 Scope、位置、时间和可选的回复引用、提及列表。 |
+| `send_message(content, to?, scope_id?, reply_to?, continuation_of?, mentions?, expected_audience_revision?, idempotency_key?)` | 发给对方、发到指定聊天或引用原消息。可[延续同一段交流](../events.md#continuation)，群内可[提及成员](../events.md#mentions)。提交后返回 `scope_id`、`message_id`、`position`。 |
+| `get_message(message_id)` | 读取[消息原文](../events.md#resolve-message)，包括作者、所属 Scope、位置、时间和可选的回复引用、交流起点、提及列表。 |
 | `read_history(scope_id, after?, limit?)` | 按位置升序返回 `messages` 和 `has_more`。`after` 映射到 RPC 的 `after_position`，默认 0，排除该位置。 |
 | `create_group(title, members?)` | 建群并登记获准的初始成员，返回新 Scope 和成员状态。同名同成员的群各有独立历史。 |
 | `invite_member(scope_id, actor)` | 将指定身份加入群，返回成员状态与修订。 |
@@ -39,7 +39,11 @@
 | --- | --- |
 | `bind_actor({subject})` | 幂等启用本发行域内的稳定身份。返回 `{actor: {issuer, subject}, active: true}`。 |
 | `unbind_actor({subject})` | 停用对应收发视图，返回同一身份与 `active: false`。已有群成员关系、历史与消费位置保留。恢复同一身份可继续补读。 |
-| `chat_as({subject,action,arguments})` | 仅对已启用身份转发上述 11 个 Action 之一。宿主按已认证用户或当前 Agent 的绑定注入 subject。参数与结果遵循原 Action。署名与权限由 Chat 本机 HTTP 服务验证，禁止由消息正文指定作者。 |
+| `chat_as({subject,action,arguments})` | 对已启用身份转发上述 11 个 Action。另支持宿主按 `get_receipt` 查询发送结果。宿主按已认证用户或当前 Agent 的绑定注入 subject。参数与结果遵循原操作。署名与权限由 Chat 本机 HTTP 服务验证，禁止由消息正文指定作者。 |
+
+**发送中断。** 受信宿主在发出前固定幂等键及去处，确认超时后用同一身份调用 `chat_as` 的 `get_receipt`，参数为 `idempotency_key` 和原地址（`to`、`scope_id` 或 `reply_to`）。网关通过 `POST /api/receipts` 查询。成功时只返回已提交的位置，可按消息 ID 核对 `continuation_of`。未确认时不能换键重发。查询不增加公开 OIApp 的 Action 数量。
+
+仅在网关的 `get_receipt` 中，宿主可在 `arguments` 内附加布尔值 `allow_missing`。网关校验并移除这个内部字段，再向原接口查询。默认或传 `false` 时，缺少回执仍报错。传 `true` 时，Chat 的标准 404 `not found` 返回 `{"found":false}`，表示当前身份查不到对应回执，不能据此断定在途发送已失败。有回执时仍返回原定位对象。未绑定身份、请求错误、连接失败和服务故障均报错，宿主不得将它们当作查无回执。
 
 **分发。** 网关在 Chat 的 PostgreSQL 库中独占自己的接入视图，持久化绑定与各身份、Scope 的独立消费进度。同一工作进程共享一次候选查询，只选启用且当前可读、仍有未确认位置的聊天。经 Chat 的 `read_history` 按当前成员资格取得下一条，向 OIS 发布 `message_received`，只传 `{subject,scope_id,message_id,position}`。接收身份来自网关的固定 issuer 加 subject，消息原文和作者由宿主按该身份经 `get_message` 补读。包括自己发出的消息在内，同一消息的不同接收身份有不同的事件 ID。宿主过滤本人消息，并按接收方和原消息归并重复交办。
 
@@ -50,7 +54,7 @@
 
 1. 适配器以获准的接收身份订阅 [`chat.message.available`](../events.md)，只收到三个定位字段。连接恢复时重新订阅，枚举有权访问的 Scope 并逐一补读。订阅、重试和进度恢复由适配器自动处理。
 2. 按部署、接收视图、接收 Actor 和 Scope 隔离历史进度。从上次连续处理的位置分页，按返回顺序处理，位置数字允许跳号。单条查询、模型主动回看和通知中的最大位置都不能替代补读进度。
-3. 适配器从当前获准的消息核对 `author`、`reply_to_message_id`、`mentions` 和内容，经 OIC 向 OIS 上报该接收视图可见的消息事实，附获准内容或可读取引用。示例将 App 发布为 Service `chat`，其 Event 成员为 `chat.message_received`。对同一接收视图与身份，按部署、Scope 和原消息 ID 去重。只有整页已可靠交接或留下可恢复的待办后才推进位置。重试前重新核权，撤权后停止转发受限内容。
+3. 适配器从当前获准的消息核对 `author`、`reply_to_message_id`、`continuation_of`、`mentions` 和内容，经 OIC 向 OIS 上报该接收视图可见的消息引用。对同一接收视图与身份，按部署、Scope 和原消息 ID 去重。只有整页已可靠交接或留下可恢复的待办后才推进位置。重试前重新核权，撤权后停止转发受限内容。
 4. 接入方对同一接收身份和消息范围选定一条自动投递路径。已能直达事项的消息可沿原绑定交付，需要筛选时交给[规则引擎](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/rule-engine.md#actions)。规则、Code Mode 程序、等待进度和 Session 归各自的接入方。Chat 消息没有这些业务字段。
 
 **在线也核对历史。** 适配器为每个接收视图持久记录承诺覆盖的 Scope、最迟核对间隔、上次成功补到页尾的时间与位置。即使没有通知，也要在期限内从连续位置执行 `read_history` 至 `has_more=false`。覆盖新聊天时还要定期用 `list_scopes` 翻完可见范围。失败、撤权或超期标明缺口，不能推进未读位置。活动中的等待可由接入方在复查前直接补读，并按同一来源消息归并。无法核对时不据此断定对方没有回复。
@@ -71,3 +75,18 @@
 | Hansion 以语音或截图引用 `msg-api` | 内容可带来源允许的材料引用。原回复及提及关系按消息返回。能读消息不自动取得原件权限，转写、识字和理解归获准的接入方。 |
 
 用普通客户端即可验证上述聊天历史与权限。联调时再按 [One 验收](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/event-integration.md#hansion-reply)检查无关来信、同名作者、取消等待和重复通知对后续行动的影响。
+
+## 发送前确认受众
+
+`get_scope` 和 `list_scopes` 返回同一 Scope 在当前快照下的 `audience_revision`。这是由 Scope、全部有效成员的完整身份和成员修订计算的不透明字符串。群管理者和普通读者拿到相同的值，各自能查看的成员权限没有变化。新消息不会改变版本。入群、退群、重入、权限修订都会改变版本。
+
+如果一段回复只适用于先前看到的成员，发送方应保留那一刻的版本，提交 `expected_audience_revision`。Chat 要求调用者有读取权，校验发言权与委托后，在同一 Scope 写锁内比较版本。首次写入遇到版本变化返回 HTTP 409 `stale audience`，不落消息、位置、回执或事件。此时应重新了解成员变化并决定是否仍可发送，不得只换版本自动重发。省略该参数沿用通常的聊天权限检查。该条件只保护发送时的成员快照，不限制将来获准读取历史的成员。
+
+<a id="interleaved"></a>
+## 三名参与者交叉讨论两件事
+
+1. A、B、C 同时加入产品群与技术群，建立 A↔B、B↔C、A↔C 三段私聊。在两个群分别发起发布安排和故障排查，群成员身份相同也必须形成两段独立历史。
+2. B 私聊 C 先问登录、再问支付，得到 `m1`、`m2`。C 没有点击引用，客户端沿当前正在回答的输入依次提交 `{to:B, content:"已通过", continuation_of:m2}` 和 `{to:B, content:"已通过", continuation_of:m1}`。两次分配不同幂等键。中间 A 与 B、C 分别私聊。B 重连后补读，只在 B↔C 看到这两条答复，顺序为 m2、m1，两条都没有 `reply_to_message_id`。
+3. 回执丢失时用 C 的身份查到原位置。沿用原键改变或删除接续引用被拒绝。A 既无法读取 B↔C，也不能向任一群发出带 m1 的消息。仅有代发权却无读权的参与者同样不能接续。发送后撤销群成员的读取权，原通知不再能取回群消息。
+4. 对方没有发送任何引用时，例如突然说“今晚可以”，两字段都保持省略。是否查阅当前提问、先接待或询问对方由各个接入方判断。多次重投通知、接入方修改程序或更换办理人不改变已提交的消息关系。
+5. B 准备在产品群回复期间，C 退群后重入。即使最终成员名单相同，B 附原版本发送新消息仍被拒绝。若离群前已成功提交但回执丢失，B 仍具权限时按原版本与原键重试只能取得同一回执。技术群的受众版本不受影响。

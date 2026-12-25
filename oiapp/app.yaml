@@ -23,7 +23,7 @@ actions:
         limit: {type: integer}
       additionalProperties: false
   get_scope:
-    description: Read conversation participants and your available permissions
+    description: Read participants, the shared audience_revision and your available permissions
     input_schema:
       type: object
       required: [scope_id]
@@ -47,6 +47,12 @@ actions:
         to: {type: object}
         scope_id: {type: string}
         reply_to: {type: string}
+        continuation_of:
+          type: string
+          description: Earlier message ID in the same conversation. Continues an exchange without quoting or addressing it.
+        expected_audience_revision:
+          type: string
+          description: Use the audience_revision from get_scope to send only if membership has not changed.
         mentions: {type: array, items: {type: object}}
         idempotency_key: {type: string}
       additionalProperties: true

@@ -6,6 +6,7 @@ Loom Chat 的目标是独立提供单聊与群聊。一个 Actor 可以给另一
 - [聊天语义与架构](docs/spec/README.md) · [主体身份与代发规则](docs/spec/README.md#identity)
 - [消息、通知与重试](docs/spec/events.md) · [消息结构](docs/spec/message-events.v1.schema.json)
 - [受信多身份网关](#gateway) · [官方 OIApp 的 11 个 Action](docs/spec/reference/actions.md#actions) · [等待 Hansion 回复接口设计](docs/spec/reference/actions.md#hansion-reply)
+- [不显示引用也能继续交流](docs/spec/events.md#continuation) · [三人、两群和交错私聊](docs/spec/reference/actions.md#interleaved)
 - [首版验收用例](docs/goal-shaping/drafts/loom-chat/initial/design.md) · [联调判据](docs/spec/events.md#恢复与联调判据)
 
 ## 启动独立本机服务

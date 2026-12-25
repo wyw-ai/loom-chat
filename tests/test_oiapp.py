@@ -114,6 +114,7 @@ class WorkerCase(unittest.TestCase):
             stdout=subprocess.PIPE,
             encoding="utf8",
         )
+        self.server = server
         self.addCleanup(self.close, server)
         port = int(server.stdout.readline().strip().rsplit(":", 1)[-1])
         self.config = dict(binding(token, port), database_url_file=str(database))
@@ -325,6 +326,49 @@ class Gateway(WorkerCase):
         self.assertEqual(len({event["event_id"] for event in batch}), len(expected))
         self.assertCountEqual([e["payload"] for e in batch],
                               [dict(locator, subject=a["subject"]) for a in expected])
+
+    def test_missing_receipt_is_opt_in_for_bound_actor_only(self):
+        self.bind(A, B)
+        dm = self.act(A, "open_dm", peer=B)
+        params = dict(dm, idempotency_key="outgoing")
+        self.act(A, "get_receipt", **params, deny=True)
+        self.act(A, "get_receipt", **params, allow_missing=False, deny=True)
+        self.assertEqual(self.act(A, "get_receipt", **params, allow_missing=True), {"found":False})
+        for value in (0, 1, None, "true", [], {}):
+            self.act(A, "get_receipt", **params, allow_missing=value, deny=True)
+        self.act(A, "get_receipt", **dm, allow_missing=True, deny=True)
+        self.act(A, "get_scope", **dm, allow_missing=True, deny=True)
+        sent = self.act(A, "send_message", **params, content="交付")
+        self.collect([A, B], sent)
+        for option in (True, False):
+            self.assertEqual(self.act(A, "get_receipt", **params, allow_missing=option), sent)
+        self.call("unbind_actor", subject=A["subject"])
+        self.act(A, "get_receipt", **params, allow_missing=True, deny=True)
+        self.close(self.server)
+        self.act(B, "get_receipt", **params, allow_missing=True, deny=True)
+
+    def test_gateway_disentangles_unquoted_replies_and_recovers_receipt(self):
+        self.bind(A, B, C)
+        ids = []
+        for topic in ("登录", "支付"):
+            request = self.act(B, "send_message", to=C, content=topic)
+            ids.append(request["message_id"])
+            self.collect([B,C], request)
+        scope = request["scope_id"]
+        for anchor in reversed(ids):
+            reply = self.act(C, "send_message", to=B, content="已通过", continuation_of=anchor,
+                             idempotency_key=anchor)
+            self.collect([B,C], reply)
+            self.assertEqual(self.act(C, "get_receipt", scope_id=scope, idempotency_key=anchor), reply)
+            self.act(B, "get_receipt", scope_id=scope, idempotency_key=anchor, deny=True)
+            self.act(A, "get_message", message_id=reply["message_id"], deny=True)
+            msg = self.act(B, "get_message", message_id=reply["message_id"])
+            self.assertEqual(msg["continuation_of"], anchor)
+            self.assertNotIn("reply_to_message_id", msg)
+        replies = self.act(B, "read_history", scope_id=scope, after=2)["messages"]
+        self.assertEqual([m["continuation_of"] for m in replies], ids[::-1])
+        self.call("unbind_actor", subject=C["subject"])
+        self.act(C, "get_receipt", scope_id=scope, idempotency_key=ids[0], deny=True)
 
     def test_large_history_is_paged_inside_the_gateway(self):
         self.bind(A, B)

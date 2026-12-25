@@ -17,7 +17,7 @@ import psycopg
 HANDLERS = ("bind_actor", "unbind_actor", "chat_as")
 ACTIONS = frozenset((
     "list_scopes", "get_scope", "open_dm", "send_message", "get_message", "read_history",
-    "create_group", "invite_member", "remove_member", "set_member_permissions", "leave_group",
+    "create_group", "invite_member", "remove_member", "set_member_permissions", "leave_group", "get_receipt",
 ))
 REJECTED = (ValueError, TypeError, LookupError, OSError, HTTPException, RecursionError, OverflowError)
 
@@ -74,6 +74,11 @@ class Gateway:
 
     def rpc(self, subject, action, args, key=None):
         check(action in ACTIONS and isinstance(args, dict))
+        allow_missing = False
+        if action == "get_receipt":
+            args = args.copy()
+            allow_missing = args.pop("allow_missing", False)
+            check(type(allow_missing) is bool)
         token = self.token.read_text(encoding="ascii").strip()
         check(len(token) >= 16 and token.isprintable() and not any(c.isspace() for c in token))
         actor = base64.urlsafe_b64encode(dump(self.actor(subject)).encode()).decode().rstrip("=")
@@ -83,8 +88,12 @@ class Gateway:
             headers["Idempotency-Key"] = key
         conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.request("POST", "/api/action/" + action, dump(args).encode(), headers)
+            path = "/api/receipts" if action == "get_receipt" else "/api/action/" + action
+            conn.request("POST", path, dump(args).encode(), headers)
             response = conn.getresponse()
+            if allow_missing and response.status == 404:
+                check(json.loads(response.read(1024)) == {"error": "not found"})
+                return {"found": False}
             check(response.status == 200)
             raw = response.read(950000)
             if len(raw) < 950000:
