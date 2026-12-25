@@ -113,6 +113,7 @@ def migrate(database, chat_path, coverage_path=None):
                 counts[name] = 0
                 continue
             counts[name] = copy_table(old, pg, name, columns)
+        chat.backfill_previews(pg)
         if coverage is not None:
             for name, columns in COVERAGE.items():
                 counts[name] = copy_table(coverage, pg, name, columns)

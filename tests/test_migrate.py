@@ -114,6 +114,8 @@ class TestMigration(unittest.TestCase):
                              "consumer:chat:CHAT_READ")
             a, b = chat.Chat(db, ALICE), chat.Chat(db, BOB)
             self.assertEqual(b.call("open_dm", {"peer": ALICE}), {"scope_id": "dm"})
+            self.assertEqual(b.call("get_scope", {"scope_id": "dm"})["last_message"],
+                             dict(position=3, message_id="m3", author=ALICE, created_at=None, preview="你好"))
             self.assertEqual(a.call("get_authorization", {"ref": "grant"})["revision"], 8)
             self.assertEqual(a.call("create_group", {"title": "开发"}, key="new"), {"scope_id": "group"})
             retry = a.call("send_message", {"to": BOB, "content": "你好"}, key="send")

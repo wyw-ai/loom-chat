@@ -1,0 +1,42 @@
+version: 2
+app: {code: loom-chat-gateway}
+runtime: {command: [python, -B, -X, utf8, worker.py]}
+events:
+  message_received:
+    description: Authorized recipient and message locator for the trusted host
+    payload_schema:
+      type: object
+      required: [subject, scope_id, message_id, position]
+      properties:
+        subject: {type: string}
+        scope_id: {type: string}
+        message_id: {type: string}
+        position: {type: integer}
+      additionalProperties: false
+actions:
+  bind_actor:
+    description: Enable a stable subject issued by this host
+    input_schema:
+      type: object
+      required: [subject]
+      properties:
+        subject: {type: string}
+      additionalProperties: false
+  unbind_actor:
+    description: Disable this subject's local access and incoming notifications
+    input_schema:
+      type: object
+      required: [subject]
+      properties:
+        subject: {type: string}
+      additionalProperties: false
+  chat_as:
+    description: Forward a Chat action as a bound subject of the trusted host
+    input_schema:
+      type: object
+      required: [subject, action, arguments]
+      properties:
+        subject: {type: string}
+        action: {type: string}
+        arguments: {type: object, additionalProperties: true}
+      additionalProperties: false

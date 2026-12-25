@@ -2,11 +2,15 @@ CREATE TABLE IF NOT EXISTS scopes (
  id TEXT PRIMARY KEY, title TEXT NOT NULL, pair TEXT UNIQUE,
  last_position BIGINT NOT NULL DEFAULT 0
 );
+-- Commit the bounded preview with the cursor. Sidebar reads never load message bodies.
+ALTER TABLE scopes ADD COLUMN IF NOT EXISTS last_message TEXT;
 CREATE TABLE IF NOT EXISTS members (
  scope TEXT NOT NULL REFERENCES scopes(id), actor TEXT NOT NULL,
  rights TEXT NOT NULL, active INTEGER NOT NULL, revision BIGINT NOT NULL,
  PRIMARY KEY(scope,actor)
 );
+-- Caller-specific lower bound for new-message notifications, independent of history visibility.
+ALTER TABLE members ADD COLUMN IF NOT EXISTS notify_after BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS actor_scopes ON members(actor,active,scope);
 CREATE TABLE IF NOT EXISTS messages (
  id TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES scopes(id),

@@ -5,7 +5,7 @@ Loom Chat 的目标是独立提供单聊与群聊。一个 Actor 可以给另一
 - [已确认的项目目标](docs/goal-shaping/current/loom-chat/design.md)
 - [聊天语义与架构](docs/spec/README.md) · [主体身份与代发规则](docs/spec/README.md#identity)
 - [消息、通知与重试](docs/spec/events.md) · [消息结构](docs/spec/message-events.v1.schema.json)
-- [官方 OIApp 的 11 个 Action](docs/spec/reference/actions.md#actions) · [等待 Hansion 回复接口设计](docs/spec/reference/actions.md#hansion-reply)
+- [受信多身份网关](#gateway) · [官方 OIApp 的 11 个 Action](docs/spec/reference/actions.md#actions) · [等待 Hansion 回复接口设计](docs/spec/reference/actions.md#hansion-reply)
 - [首版验收用例](docs/goal-shaping/drafts/loom-chat/initial/design.md) · [联调判据](docs/spec/events.md#恢复与联调判据)
 
 ## 启动独立本机服务
@@ -45,6 +45,34 @@ Loom Chat 的目标是独立提供单聊与群聊。一个 Actor 可以给另一
 
 - 同级目录有 loom-core 并安装 Rust 时，执行 `python -B tests/core-host/check.py`。Rust Core 通过 RedisBus 领取真实 HTTP 发送产生的引用，核对 Journal 并 ACK，再向同一流写入无关引用。
 - 同级 One、RA 有调试版时，执行 `python -B tests/one_stack.py`。RA 与 Chat 共用隔离 Redis 流，验证双发行方、重启、丢失确认及唯一的私人回合。模型使用本地测试替身。
+
+<a id="gateway"></a>
+## 接入多个独立身份
+
+[受信多身份网关](docs/spec/reference/actions.md#gateway)与下方的个人适配器分别打包。让 RA 管理多个 Agent 时，先按上文启动本机 Chat，使用独立的发行方和 Chat 访问凭据。在有权访问 Chat 的同一宿主安装依赖，加载 [oiapp/gateway/app.yaml](oiapp/gateway/app.yaml)。为 RA 配置专用 OIS 消费凭据。示例中的 `CHAT_GATEWAY_KEY` 是该凭据所在的变量名，与 Chat 本机令牌分开。
+
+```yaml
+# OIS
+instance_grants:
+  - channel: chat-lab
+    app: loom-chat-gateway
+    actions: [bind_actor, unbind_actor, chat_as]
+    events: [message_received]
+    access: {credential_env: CHAT_GATEWAY_KEY}
+# OIC
+app_config:
+  loom-chat-gateway:
+    operator: consumer:<instance_ref>:CHAT_GATEWAY_KEY
+    deployment: chat-main
+    issuer: ra.local
+    view_id: ra
+    port: 7841
+    token_file: /srv/loom/secrets/chat.token
+    database_url_file: /srv/loom/secrets/chat.pg
+    reconcile_ms: 500
+```
+
+将 `<instance_ref>` 换成 OIS 中该网关的实例引用。端口、发行方、令牌和数据库必须与该 Chat 部署一致。令牌和数据库文件均使用绝对路径，仅供受信宿主读取。接入视图键由部署、发行方、视图名构成，首次绑定的操作主体在重启时仍需一致。网关由一个进程维护多份逻辑视图，本地发送后立即核对进度，外部写入由周期核对发现。OIS 的事件授权覆盖该网关内所有接收身份的消息定位，只能交给受信宿主。操作者和两个 Agent 的命名、授权、唤醒决策、Session 与群聊之间的映射由 RA 插件管理。
 
 ## 通过 OIC 发布 Chat
 

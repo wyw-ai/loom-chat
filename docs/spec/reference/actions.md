@@ -1,6 +1,6 @@
 # 从 OI 使用 Loom Chat
 
-官方 [loom-chat OIApp](../../../oiapp/app.yaml) 通过本机 HTTP 服务使用 Chat。实例绑定单一身份和接收视图。OIS 按 Service 控制可调用的成员，Chat 依[当前身份与委托](../README.md#identity)核实每次实际操作。工具参数只表达要做的事。作者、实际调用者和委托依据取自可信上下文。实例用本人权限调用，代发由 HTTP 服务办理。[运行说明](../../../README.md)
+官方 [loom-chat OIApp](../../../oiapp/app.yaml) 通过本机 HTTP 服务使用 Chat。实例绑定单一身份和接收视图。OIS 按实例授权控制可调用的成员，Chat 依[当前身份与委托](../README.md#identity)核实每次实际操作。工具参数只表达要做的事。作者、实际调用者和委托依据取自可信上下文。实例用本人权限调用，代发由 HTTP 服务办理。[运行说明](../../../README.md)
 
 <a id="actions"></a>
 ## 11 个 Action
@@ -21,9 +21,29 @@
 | `set_member_permissions(scope_id, actor, permissions, expected_revision)` | 以该成员的当前修订为前提设置群内权限，返回新修订。冲突后先重读成员状态。 |
 | `leave_group(scope_id)` | 当前身份退出群，返回本人离群结果，其他成员的历史保留。 |
 
+<a id="recent"></a>
+**聊天列表。** `list_scopes` 和 `get_scope` 都返回 `last_position`、`last_message`。空会话分别为 0 和 null。最新消息只返回 `message_id`、`position`、`author`、`created_at` 和 `preview`。预览取字符串或对象中的文本字段 `text`，折叠空白后最多 120 个 Unicode 码点，截断时含省略号。没有文本时显示“[消息]”。导入的历史缺少时间时 `created_at` 为 null。客户端按纯文本渲染，可按时间排列群聊与私聊。分页沿用稳定的 Scope 游标，消息到达不会改变分页顺序。
+
+在同一事务提交消息、位置和摘要，幂等重试不会刷新时间。已有数据库初始化和离线导入时仅对缺少摘要的非空会话补取末条。服务以调用方当前读取权筛选、按页批量读取成员和摘要，不按行查询聊天历史。用户与两位 Agent 在群里交谈时三人都能读到群摘要，两个 Agent 之间的私聊只出现在两人的列表里。失去读取权的用户不可列出该会话或按 ID 获取摘要。接收位置、已读位置、模型处理位置由接入方分别维护。
+
 **寻址和重试。** `content` 是 JSON 值，文本直接传字符串。`to`、`scope_id`、`reply_to` 至少提供一项。单聊可直接指定 `to`，无需先打开会话。`reply_to` 取同一 Scope 的可读消息 ID，写入 `reply_to_message_id`。仅给消息 ID 时由适配器[按权限定位](../events.md#resolve-message)。同时给出的地址必须指向同一聊天，在校验通过前不另建私聊。需要安全重试时沿用[同一调用者、规范化目的地和幂等键](../events.md#send-key)。发送成功只证明消息已提交。
 
 **群权限。** 成员管理只适用于群。Chat 在提交时分别检查邀请、移除、修改权限和本人退出所需资格，禁止授予超出可管理范围的权限。权限修订针对该 Scope 下的成员，移除后重新加入也不能沿用旧修订覆盖新状态。群内授权和身份代发权分别维护。
+
+<a id="gateway"></a>
+## 受信多身份接入
+
+[loom-chat-gateway](../../../oiapp/gateway/app.yaml) 面向能证明自己所辖参与者身份的宿主。每个实例固定 Chat 部署、发行方、接入视图和 OIS 操作主体。OIS 的调用和事件授权都只授予该宿主的专用服务凭据。禁止把以下三个管理操作暴露给普通 Agent、通用工具目录或浏览器。身份分配由宿主负责，改名不改 subject，注销后不复用。需要彼此隔离的宿主使用不同的发行方与凭据。
+
+| 宿主操作 | 契约 |
+| --- | --- |
+| `bind_actor({subject})` | 幂等启用本发行域内的稳定身份。返回 `{actor: {issuer, subject}, active: true}`。 |
+| `unbind_actor({subject})` | 停用对应收发视图，返回同一身份与 `active: false`。已有群成员关系、历史与消费位置保留。恢复同一身份可继续补读。 |
+| `chat_as({subject,action,arguments})` | 仅对已启用身份转发上述 11 个 Action 之一。宿主按已认证用户或当前 Agent 的绑定注入 subject。参数与结果遵循原 Action。署名与权限由 Chat 本机 HTTP 服务验证，禁止由消息正文指定作者。 |
+
+**分发。** 网关在 Chat 的 PostgreSQL 库中独占自己的接入视图，持久化绑定与各身份、Scope 的独立消费进度。同一工作进程共享一次候选查询，只选启用且当前可读、仍有未确认位置的聊天。经 Chat 的 `read_history` 按当前成员资格取得下一条，向 OIS 发布 `message_received`，只传 `{subject,scope_id,message_id,position}`。接收身份来自网关的固定 issuer 加 subject，消息原文和作者由宿主按该身份经 `get_message` 补读。包括自己发出的消息在内，同一消息的不同接收身份有不同的事件 ID。宿主过滤本人消息，并按接收方和原消息归并重复交办。
+
+**连续性。** get_scope 和 list_scopes 返回当前调用方的 `notify_after`。首次加入、重新入群或恢复读取权时，Chat 在成员变更事务中记下当时的最后位置。连续可读期间仅变更发言权不推进该位置。宿主可补读有权查看的旧上下文，网关通知与自动唤醒仅面向此位置以后的新消息。只有 OIS 确认相同事件 ID 才推进该视图的位置。丢失回执后按原 ID 重投，断开数据库连接时失去独占权，替代进程从已确认位置接续。接收通知不等于已经唤醒或完成回复。已发到外部的通知可能晚于撤权到达，接入方应在补读和交办前复核当前绑定。每个接收身份在同一范围只允许一条自动交办路径。外部注意力机制接管的范围停用默认交办。参见[接入配置](../../../README.md#gateway)。
 
 <a id="reconcile"></a>
 ## 从 Chat 通知到 OI 事件

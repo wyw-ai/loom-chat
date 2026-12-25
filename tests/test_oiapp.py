@@ -85,7 +85,11 @@ class Ownership(unittest.TestCase):
                     worker.Adapter(dict(config, **change))
 
 
-class Adapter(unittest.TestCase):
+class WorkerCase(unittest.TestCase):
+    directory = HERE / "oiapp"
+    handlers = ACTIONS
+    payload_fields = {"scope_id", "message_id", "position"}
+
     def setUp(self):
         self.db = new_database(self)
         tmp = tempfile.TemporaryDirectory()
@@ -121,7 +125,7 @@ class Adapter(unittest.TestCase):
     def start(self):
         self.worker = subprocess.Popen(
             [sys.executable, "-X", "utf8", "-B", "worker.py"],
-            cwd=HERE / "oiapp",
+            cwd=self.directory,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -136,7 +140,7 @@ class Adapter(unittest.TestCase):
         threading.Thread(target=read, args=(self.worker,), daemon=True).start()
         self.send({"type": "start", "protocol": 1, "config": self.config})
         ready = self.replies.get(timeout=4)
-        self.assertEqual(set(ready["handlers"]), set(ACTIONS))
+        self.assertEqual(set(ready["handlers"]), set(self.handlers))
 
     def close(self, proc):
         if proc.stdin.closed:
@@ -158,7 +162,7 @@ class Adapter(unittest.TestCase):
     def acknowledge(self, packet):
         self.assertEqual(packet["type"], "publish")
         self.assertEqual(packet["event"], "message_received")
-        self.assertEqual(set(packet["payload"]), {"scope_id", "message_id", "position"})
+        self.assertEqual(set(packet["payload"]), self.payload_fields)
         self.events.append(packet)
         self.send(
             {
@@ -192,6 +196,8 @@ class Adapter(unittest.TestCase):
             else:
                 self.acknowledge(resp)
 
+
+class Adapter(WorkerCase):
     def test_all_actions_and_private_view(self):
         self.call("list_scopes", identity="other", expect_error=True)
         dm = self.call("open_dm", peer=B)["scope_id"]
@@ -290,6 +296,99 @@ class Adapter(unittest.TestCase):
                 return
             time.sleep(0.02)
         self.fail("no durable confirmation")
+
+
+class Gateway(WorkerCase):
+    directory = HERE / "oiapp" / "gateway"
+    handlers = ("bind_actor", "unbind_actor", "chat_as")
+    payload_fields = WorkerCase.payload_fields | {"subject"}
+
+    def start(self):
+        self.config.pop("actor", None)
+        self.config["issuer"] = A["issuer"]
+        super().start()
+
+    def act(self, who, action, deny=False, **args):
+        return self.call("chat_as", subject=who["subject"], action=action,
+                         arguments=args, expect_error=deny)
+
+    def bind(self, *people):
+        for person in people:
+            self.assertEqual(self.call("bind_actor", subject=person["subject"]),
+                             {"actor": person, "active": True})
+
+    def collect(self, expected, locator):
+        while len(self.events) < len(expected):
+            self.acknowledge(self.replies.get(timeout=5))
+        batch = self.events[:len(expected)]
+        del self.events[:len(expected)]
+        self.assertEqual(len({event["event_id"] for event in batch}), len(expected))
+        self.assertCountEqual([e["payload"] for e in batch],
+                              [dict(locator, subject=a["subject"]) for a in expected])
+
+    def test_large_history_is_paged_inside_the_gateway(self):
+        self.bind(A, B)
+        scope = self.act(A, "open_dm", peer=B)["scope_id"]
+        for i in range(4):
+            self.act(A, "send_message", content=str(i) + "x" * 250000, scope_id=scope)
+        summary = self.act(B, "list_scopes")["scopes"][0]
+        self.assertEqual(summary["last_position"], 4)
+        self.assertEqual(summary["last_message"]["preview"], "3" + "x" * 118 + "…")
+        page = self.act(B, "read_history", scope_id=scope, limit=4)
+        self.assertTrue(page["has_more"])
+        again = self.act(B, "read_history", scope_id=scope, after=page["messages"][-1]["position"])
+        self.assertEqual([m["position"] for m in page["messages"] + again["messages"]], [1,2,3,4])
+        self.assertFalse(again["has_more"])
+
+    def test_group_identity_delivery_and_revocation(self):
+        self.call("bind_actor", identity="untrusted", subject=A["subject"], expect_error=True)
+        self.act(A, "list_scopes", deny=True)
+        self.bind(A, A, B, C)
+        self.act(A, "authorize", deny=True)
+        self.act(A, "send_message", author=B, content="spoof", to=C, deny=True)
+        scope = self.act(A, "create_group", title="Team", members=[B,C])["scope_id"]
+        first = self.act(A, "send_message", content="check", scope_id=scope, mentions=[B])
+        self.collect([A,B,C], first)
+        answer = dict(reply_to=first["message_id"], content="done", mentions=[C], idempotency_key="r1")
+        reply = self.act(B, "send_message", **answer)
+        self.assertEqual(reply, self.act(B, "send_message", **answer))
+        self.collect([A,B,C], reply)
+        original = self.act(C, "get_message", message_id=reply["message_id"])
+        self.assertEqual(original["author"], B)
+        self.assertEqual(original["mentions"], [C])
+        self.assertEqual(original["reply_to_message_id"], first["message_id"])
+        self.act(A, "remove_member", scope_id=scope, actor=C)
+        self.act(C, "get_message", message_id=reply["message_id"], deny=True)
+        self.call("unbind_actor", subject=B["subject"])
+        self.act(B, "list_scopes", deny=True)
+        last = self.act(A, "send_message", scope_id=scope, content="later")
+        self.collect([A], last)
+        with self.assertRaises(queue.Empty):
+            self.replies.get(timeout=.5)
+        self.bind(B)
+        self.collect([B], last)
+        self.assertEqual(len(self.act(B, "read_history", scope_id=scope)["messages"]), 3)
+
+    def test_confirmed_delivery_survives_restart_and_unconfirmed_replays(self):
+        self.bind(A)
+        ptr = self.call("chat_as", subject=A["subject"], action="send_message",
+                        arguments={"to": B, "content": "private"}, hold=True)
+        pending = self.events.pop() if self.events else self.replies.get(timeout=4)
+        self.close(self.worker)
+        self.start()
+        replay = self.replies.get(timeout=4)
+        self.assertEqual(pending["event_id"], replay["event_id"])
+        self.assertEqual(replay["payload"], dict(ptr,subject=A["subject"]))
+        self.acknowledge(replay)
+        self.events.clear()
+        self.act(A, "get_message", message_id=ptr["message_id"])
+        self.close(self.worker)
+        self.start()
+        self.bind(C, B)
+        self.act(C, "get_message", message_id=ptr["message_id"], deny=True)
+        self.collect([B], ptr)
+        with self.assertRaises(queue.Empty):
+            self.replies.get(timeout=.6)
 
 
 if __name__ == "__main__":

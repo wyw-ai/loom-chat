@@ -6,7 +6,7 @@ from pathlib import Path
 import uuid
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 
 ACTIONS = ("list_scopes", "get_scope", "open_dm", "send_message", "get_message", "read_history",
@@ -77,6 +77,31 @@ def initialize(database):
         db.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
         if db.execute("SELECT v FROM core_version WHERE ns='chat'").fetchone()["v"] != 1:
             raise RuntimeError("unsupported Chat journal version")
+        backfill_previews(db)
+
+
+def message_preview(message):
+    content = message["content"]
+    if isinstance(content, dict):
+        content = content.get("text")
+    preview = " ".join(content.split()) if isinstance(content, str) else ""
+    if len(preview) > 120:
+        preview = preview[:119] + "…"
+    return dict(position=message["position"], message_id=message["message_id"],
+                author=message["author"], created_at=message.get("created_at"),
+                preview=preview or "[消息]")
+
+
+def backfill_previews(db):
+    """Read only the indexed last message for each populated scope missing a preview."""
+    with db.cursor("last_messages", row_factory=tuple_row) as rows, db.cursor() as updates:
+        rows.execute("""SELECT s.id,s.last_position,m.doc FROM scopes s JOIN messages m
+                        ON m.scope=s.id AND m.position=s.last_position
+                        WHERE s.last_position>0 AND s.last_message IS NULL""")
+        while batch := rows.fetchmany(16):
+            updates.executemany("""UPDATE scopes SET last_message=%s
+                WHERE id=%s AND last_position=%s AND last_message IS NULL""",
+                [(dump(message_preview(json.loads(doc))), sid, pos) for sid, pos, doc in batch])
 
 
 def locator(msg):
@@ -270,24 +295,44 @@ class Chat:
                 "active": bool(m["active"]), "revision": m["revision"]}
 
     def put_member(self, scope, who, rights, active=True):
-        self.db.execute("""INSERT INTO members VALUES(%s,%s,%s,%s,1)
+        self.db.execute("""INSERT INTO members(scope,actor,rights,active,revision,notify_after)
+            VALUES(%s,%s,%s,%s,1,(SELECT last_position FROM scopes WHERE id=%s))
             ON CONFLICT(scope,actor) DO UPDATE SET rights=excluded.rights,
-              active=excluded.active,revision=members.revision+1""",
-                        (scope, who, dump(sorted(rights)), int(active)))
+              active=excluded.active,revision=members.revision+1,
+              notify_after=CASE WHEN members.active=1 AND members.rights::jsonb ? 'read'
+                THEN members.notify_after ELSE excluded.notify_after END""",
+                        (scope, who, dump(sorted(rights)), int(active), scope))
         row = self.one("SELECT * FROM members WHERE scope=%s AND actor=%s", scope, who)
         return {"scope_id": scope, **self.describe(row)}
 
+    def scope_page(self, *, scope=None, after="", limit=1):
+        # Read visible summaries and all their members in two queries in the
+        # same snapshot. Never page over messages or fetch a body per room.
+        rows = self.db.execute("""SELECT m.scope,m.rights,m.notify_after,s.title,
+                s.pair IS NOT NULL AS dm,s.last_position,s.last_message
+            FROM members m JOIN scopes s ON s.id=m.scope
+            WHERE m.actor=%s AND m.active=1 AND m.rights::jsonb ? 'read'
+              AND m.scope>%s AND (%s::text IS NULL OR m.scope=%s)
+            ORDER BY m.scope LIMIT %s""", (self.caller, after, scope, scope, limit))
+        rooms = {r["scope"]: dict(scope_id=r["scope"], title=r["title"], kind="dm" if r["dm"] else "group",
+                                 members=[], permissions=json.loads(r["rights"]), notify_after=r["notify_after"],
+                                 last_position=r["last_position"],
+                                 last_message=json.loads(r["last_message"]) if r["last_message"] else None)
+                 for r in rows}
+        if rooms:
+            for row in self.db.execute("""SELECT * FROM members WHERE active=1 AND scope=ANY(%s)
+                    ORDER BY scope,actor""", (list(rooms),)):
+                item = rooms[row["scope"]]
+                if row["actor"] == self.caller or "manage" in item["permissions"]:
+                    item["members"].append(self.describe(row))
+                else:
+                    item["members"].append({"actor": json.loads(row["actor"])})
+        return list(rooms.values())
+
     def info(self, scope):
-        me = self.verify(scope, "read")
-        s = self.one("SELECT * FROM scopes WHERE id=%s", scope)
-        members = []
-        for row in self.db.execute("SELECT * FROM members WHERE scope=%s AND active=1 ORDER BY actor", (scope,)):
-            if row["actor"] == self.caller or "manage" in json.loads(me["rights"]):
-                members.append(self.describe(row))
-            else:
-                members.append({"actor": json.loads(row["actor"])})
-        return dict(scope_id=scope, title=s["title"], kind="dm" if s["pair"] else "group",
-                    members=members, permissions=json.loads(me["rights"]))
+        rooms = self.scope_page(scope=text(scope))
+        check(rooms, 404, "not found")
+        return rooms[0]
 
     def list_scopes(self, args):
         fields(args, "", "query limit cursor")
@@ -295,17 +340,17 @@ class Chat:
         q = text(args["query"]).casefold() if "query" in args else ""
         cursor = text(args["cursor"]) if "cursor" in args else ""
         values = []
-        for m in self.db.execute("""SELECT scope,rights FROM members
-                WHERE actor=%s AND active=1 AND scope>%s ORDER BY scope""", (self.caller, cursor)):
-            if "read" not in json.loads(m["rights"]):
-                continue
-            item = self.info(m["scope"])
-            if q and not any(q in value.casefold() for value in
-                    [item["title"]] + [v for x in item["members"] for v in x["actor"].values()]):
-                continue
-            values.append(item)
-            if len(values) > limit:
+        size = 100 if q else limit + 1
+        while len(values) <= limit:
+            page = self.scope_page(after=cursor, limit=size)
+            for item in page:
+                if q and not any(q in value.casefold() for value in
+                        [item["title"]] + [v for x in item["members"] for v in x["actor"].values()]):
+                    continue
+                values.append(item)
+            if len(page) < size:
                 break
+            cursor = page[-1]["scope_id"]
         return {"scopes": values[:limit], "next_cursor": values[limit-1]["scope_id"] if len(values) > limit else None}
 
     def get_scope(self, args):
@@ -479,10 +524,11 @@ class Chat:
             check(destination.startswith("group:") and names and all(self.member(scope, name) for name in names))
         pos = self.one("SELECT last_position FROM scopes WHERE id=%s", scope)["last_position"] + 1
         number(pos, 1)
-        self.db.execute("UPDATE scopes SET last_position=%s WHERE id=%s", (pos,scope))
         now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
         message = dict(scope_id=scope, message_id=ident("msg"), position=pos, created_at=now,
                        author=json.loads(author), content=args["content"])
+        self.db.execute("UPDATE scopes SET last_position=%s,last_message=%s WHERE id=%s",
+                        (pos, dump(message_preview(message)), scope))
         if "mentions" in args:
             message["mentions"] = args["mentions"]
         if "reply_to" in args:

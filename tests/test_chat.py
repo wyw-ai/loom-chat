@@ -3,6 +3,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pg_fixture import new_database
 from threading import Thread
+from unittest.mock import patch
 import unittest
 import urllib.request
 import urllib.error
@@ -51,6 +52,69 @@ class TestChat(unittest.TestCase):
             self.call(A, "send_message", {"scope_id":ids[0],"content":"@B","mentions":[B]})
         self.assertEqual(self.call(A,"read_history",{"scope_id":ids[0]})["messages"][0]["position"],1)
 
+    def test_scope_preview_is_bounded_and_follows_read_access(self):
+        group = self.call(A, "create_group", {"title": "QA", "members": [B]})
+        addr = {"scope_id": group["scope_id"]}
+        self.assertEqual((group["last_position"], group["last_message"]), (0, None))
+        sent = self.call(A, "send_message", {**addr, "content": "  状态\n更新  " + "甲" * 300000})
+        room = self.call(B, "get_scope", addr)
+        body = self.call(B, "get_message", {"message_id": sent["message_id"]})
+        self.assertEqual(room["last_position"], 1)
+        self.assertEqual(room["last_message"], {
+            "position": 1, "message_id": sent["message_id"], "author": A, "created_at": body["created_at"],
+            "preview": "状态 更新 " + "甲" * 113 + "…",
+        })
+        self.assertEqual(room, self.call(B, "list_scopes", {})["scopes"][0])
+        self.assertNotIn("甲" * 120, str(room))
+        self.assertNotIn("permissions", next(m for m in room["members"] if m["actor"] == A))
+        revision = next(m for m in room["members"] if m["actor"] == B)["revision"]
+        self.call(A, "set_member_permissions", {**addr, "actor": B, "permissions": [], "expected_revision": revision})
+        for who in [B, C]:
+            self.assertFalse(self.call(who, "list_scopes", {})["scopes"])
+            with self.assertRaises(Error):
+                self.call(who, "get_scope", addr)
+
+    def test_group_manager_cannot_see_members_direct_preview(self):
+        self.call(A, "create_group", {"title": "Team", "members": [B, C]})
+        first = {"to": C, "content": "private", "idempotency_key": "first"}
+        sent = self.call(B, "send_message", first)
+        self.call(C, "send_message", {"to": B, "content": "answer"})
+        self.assertEqual(self.call(B, "send_message", first), sent)
+        dm = {"scope_id": sent["scope_id"]}
+        for peer in (B, C):
+            latest = self.call(peer, "get_scope", dm)["last_message"]
+            self.assertEqual((latest["author"], latest["preview"], latest["position"]), (C, "answer", 2))
+        rooms = self.call(A, "list_scopes", {})["scopes"]
+        self.assertEqual([(r["kind"], r["last_message"]) for r in rooms], [("group", None)])
+        with self.assertRaises(Error):
+            self.call(A, "get_scope", dm)
+
+    def test_preview_batch_paging_and_backfill(self):
+        with open_db(self.path) as db:
+            account = Chat(db, A)
+            ids = []
+            for i in range(5):
+                room = account.call("create_group", {"title": f"Team {i}", "members": [B]})
+                ids.append(room["scope_id"])
+                account.call("send_message", {"scope_id": ids[-1], "content": {"text": "🌿  新消息", "data": "hidden"}})
+            account.call("send_message", {"scope_id": ids[-1], "content": {"data": "hidden"}})
+            db.execute("UPDATE scopes SET last_message=NULL")
+        initialize(self.path)
+        with open_db(self.path) as db:
+            account = Chat(db, B)
+            with patch.object(db, "execute", wraps=db.execute) as commands:
+                page = account.call("list_scopes", {"limit": 3})
+                self.assertEqual(len(commands.call_args_list), 3)  # BEGIN, summaries, members
+                self.assertNotIn("FROM messages", str(commands.call_args_list))
+            end = account.call("list_scopes", {"cursor": page["next_cursor"], "query": "team"})
+            all_rooms = page["scopes"] + end["scopes"]
+            self.assertEqual([r["scope_id"] for r in all_rooms], sorted(ids))
+            self.assertIsNone(end["next_cursor"])
+            for r in all_rooms:
+                expected = "[消息]" if r["scope_id"] == ids[-1] else "🌿 新消息"
+                self.assertEqual(r["last_message"]["preview"], expected)
+                self.assertNotIn("hidden", str(r))
+
     def test_group(self):
         group = self.call(A,"create_group",{"title":"开发"},key="new")
         self.assertEqual(group, self.call(A,"create_group",{"title":"开发"},key="new"))
@@ -80,7 +144,11 @@ class TestChat(unittest.TestCase):
         self.call(A,"remove_member",invited)
         with self.assertRaises(Error):
             self.call(B,"get_scope",{"scope_id":sid})
+        away = self.call(A,"send_message",{"scope_id":sid,"content":"during absence"})
         self.call(A,"invite_member",invited)
+        info = self.call(B,"get_scope",{"scope_id":sid})
+        self.assertEqual(info["notify_after"], away["position"])
+        self.assertEqual(self.call(B,"get_message",{"message_id":away["message_id"]})["author"], A)
         with self.assertRaises(Error):
             self.call(A,"set_member_permissions",rights)
         self.call(B,"leave_group",{"scope_id":sid})
