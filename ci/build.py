@@ -44,7 +44,10 @@ def files(commit):
         blobs[path] = oid
     if set(blobs) != set(INPUTS):
         raise ValueError("Incomplete Chat server tree")
-    result = {Path(name).name: git("cat-file", "blob", oid) for name, oid in blobs.items()}
+    return service_files({Path(name).name: git("cat-file", "blob", oid) for name, oid in blobs.items()})
+
+
+def service_files(result):
     original = b"[python, -B, -X, utf8, worker.py]"
     if result["app.yaml"].count(original) != 1:
         raise ValueError("Unexpected OIApp command")

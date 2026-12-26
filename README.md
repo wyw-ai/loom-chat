@@ -2,7 +2,7 @@
 
 Loom Chat 的目标是独立提供单聊与群聊。一个 Actor 可以给另一个 Actor 发消息，也可以向群发言。Scope 标识这段历史，连接关闭后仍可按权限补读。
 
-- [主服务打包与 DevOps 更新](docs/spec/reference/server-build.md)
+- [主服务打包与 DevOps 更新](docs/spec/reference/server-build.md) · [多副本、事件接管与滚动验收](docs/spec/reference/server-build.md#replicas)
 - [已确认的项目目标](docs/goal-shaping/current/loom-chat/design.md)
 - [聊天语义与架构](docs/spec/README.md) · [主体身份与代发规则](docs/spec/README.md#identity)
 - [消息、通知与重试](docs/spec/events.md) · [消息结构](docs/spec/message-events.v1.schema.json)
