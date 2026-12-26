@@ -8,9 +8,38 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from ci import build
+
+
+class StorageContract(unittest.TestCase):
+    def test_anchor_changes_only_with_persisted_contract_paths(self):
+        with TemporaryDirectory() as tmp, patch.object(build, "ROOT", Path(tmp)):
+            build.git("init", "-q")
+            def commit(name):
+                path = build.ROOT / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("test")
+                build.git("add", name)
+                build.git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                          "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+                return build.git("rev-parse", "HEAD").decode().strip()
+
+            without_contract = commit("README")
+            with self.assertRaises(SystemExit):
+                build.data_contract(without_contract)
+            for name in ("schema.sql", "oiapp/worker.py", "chat.py", "event_bus.py"):
+                revision = commit(name)
+                self.assertEqual(build.data_contract(revision), revision)
+            unrelated = commit("docs/notes")
+            self.assertEqual(build.data_contract(unrelated), revision)
+
+    def test_shallow_history_refused(self):
+        with patch.object(build, "git", return_value=b"true\n"):
+            with self.assertRaisesRegex(SystemExit, "complete Git history"):
+                build.data_contract("HEAD")
 
 
 class ServicePackage(unittest.TestCase):
@@ -25,6 +54,10 @@ class ServicePackage(unittest.TestCase):
             supplied = Path(os.environ["LOOM_TEST_SERVER_PACKAGE"])
             self.assertEqual(supplied.read_bytes(), self.archive.read_bytes())
             self.archive = supplied
+            source = json.loads(supplied.with_name("source.json").read_bytes())
+            self.assertEqual(source["commit"], build.git("rev-parse", "HEAD").decode().strip())
+            expected = build.data_contract(source["commit"])
+            self.assertEqual(source["dependencies"]["data-contract"], expected)
 
     def test_exact_reproducible_payload(self):
         again = self.root / "again.zip"

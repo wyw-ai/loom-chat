@@ -4,7 +4,7 @@
 
 [项目目标](../goal-shaping/current/loom-chat/design.md) · [主体身份与代发](#identity) · [写入幂等](events.md#send-key) · [恢复与联调](events.md#恢复与联调判据)
 
-部署主服务、核对签收和回滚时，读[主干构建与 DevOps 更新](reference/server-build.md)。
+部署主服务、审核数据契约、核对签收和回滚时，读[主干构建与 DevOps 更新](reference/server-build.md)。
 
 从 OI 接入时，读[官方 Chat OIApp 的 11 个 Action](reference/actions.md#actions)、[聊天列表和最近消息](reference/actions.md#recent)、[在线补读](reference/actions.md#reconcile)、[受信多身份接入](reference/actions.md#gateway)与[等待 Hansion 回复的联调判据](reference/actions.md#hansion-reply)。这些是适配器的目标接口，底层使用 Chat 公开 RPC。接收方不需要自行轮询或访问 Chat 所在部署的 Core。
 

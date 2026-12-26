@@ -6,6 +6,7 @@ from zipfile import ZipFile, ZipInfo
 import argparse
 import json
 import os
+import re
 import subprocess
 
 
@@ -14,10 +15,21 @@ REPOSITORY = "https://github.com/wyw-ai/loom-chat"
 ARTIFACT = "chat-server.zip"
 INPUTS = ("chat_runner.py", "chat.py", "server.py", "schema.sql", "event_bus.py",
           "oiapp/app.yaml", "oiapp/worker.py", "requirements.txt")
+# Include the persisted message representation, delivery cursor and event references.
+DATA_PATHS = ("schema.sql", "oiapp/worker.py", "chat.py", "event_bus.py")
 
 
 def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def data_contract(commit):
+    if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise SystemExit("Chat storage contract requires complete Git history")
+    revision = git("log", "-1", "--format=%H", commit, "--", *DATA_PATHS).decode().strip()
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise SystemExit("Missing Chat storage contract revision")
+    return revision
 
 
 def files(commit):
@@ -66,7 +78,8 @@ def main(out):
         data = path.read_bytes()
         digest = sha256(data).hexdigest()
         source = dict(schema=1, repository=REPOSITORY, commit=commit, artifact=ARTIFACT,
-                      sha256=digest, size=len(data), platform="linux/amd64", dependencies={})
+                      sha256=digest, size=len(data), platform="linux/amd64",
+                      dependencies={"data-contract": data_contract(commit)})
         out.mkdir()
         path.replace(out / ARTIFACT)
         (out / "SHA256SUMS").write_bytes(f"{digest}  {ARTIFACT}\n".encode("ascii"))
