@@ -1,0 +1,12 @@
+version: 2
+project: chat-gateway
+units:
+  gateway:
+    oiapp: {file: oiapp/gateway/app.yaml}
+    bindings: {directory: directory, host: client, chat: chat}
+dependencies:
+  chat: {kind: deployment, project: chat, capabilities: [chat]}
+  directory: {kind: deployment, capabilities: [ois], share: loom.oi/server}
+  client: {kind: deployment, project: oic, capabilities: [oic]}
+inputs: [actor_delegations]
+maintenance: {on_failure: rollback}

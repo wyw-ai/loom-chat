@@ -1,0 +1,15 @@
+version: 2
+project: chat
+units:
+  server:
+    oiapp: {file: oiapp/app.yaml}
+    bindings: {directory: directory, host: client, storage: journal, events: notifications}
+dependencies:
+  journal: {kind: resource, capabilities: [postgres], share: loom.events/store, allocate: true}
+  notifications: {kind: resource, capabilities: [redis], share: loom.events/bus}
+  directory: {kind: deployment, capabilities: [ois], share: loom.oi/server}
+  client: {kind: deployment, project: oic, capabilities: [oic]}
+provides:
+  chat: {unit: server, capabilities: [chat]}
+inputs: [chat_server_package, issuer_binding]
+maintenance: {on_failure: rollback}

@@ -1,5 +1,7 @@
 # 聊天语义与架构
 
+[应用部署与共享依赖](reference/application-deployment.md)
+
 状态为首版 Spec 草案。本文给出可评审的语义基线。[消息事件、公开通知及字段](events.md)规定本期拟接入的数据结构。协议绑定与错误码在接口定稿时确定。
 
 [项目目标](../goal-shaping/current/loom-chat/design.md) · [主体身份与代发](#identity) · [写入幂等](events.md#send-key) · [恢复与联调](events.md#恢复与联调判据)
